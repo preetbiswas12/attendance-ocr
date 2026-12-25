@@ -65,12 +65,16 @@ function MarkAttendancePage() {
       }
     } catch (err) {
       console.error("Error:", err);
-      setError(
-        err.response?.data?.error ||
-          "Could not reach the backend. Make sure it is running on " +
-            API_URL +
-            "."
-      );
+      if (err.response?.status === 413) {
+        setError("Image is too large. Please upload a file under 16 MB.");
+      } else {
+        setError(
+          err.response?.data?.error ||
+            "Could not reach the backend. Make sure it is running on " +
+              API_URL +
+              "."
+        );
+      }
     } finally {
       setLoading(false);
     }

@@ -2,6 +2,8 @@ import React, { useState } from "react";
 import axios from "axios";
 import "../App.css";
 
+const API_URL = process.env.REACT_APP_API_URL || "http://localhost:5000";
+
 function MonthlySummarizerPage() {
   const [form, setForm] = useState({
     className: "",section: "",month: "",debarPercent: 75,});
@@ -37,7 +39,7 @@ function MonthlySummarizerPage() {
       setLoading(true);
       setError("");
       setDebarMsg("");
-      const res = await axios.post("http://localhost:5000/monthly-summary", data);
+      const res = await axios.post(`${API_URL}/monthly-summary`, data);
 
       if (res.data.status === 'success') {
         setDetailedResults(res.data.results || []);
@@ -47,8 +49,14 @@ function MonthlySummarizerPage() {
         setDetailedResults([]);
       }
     } catch (err) {
-      setError("Failed to process the register image.");
       setDetailedResults([]);
+      if (err.response?.status === 413) {
+        setError("Image is too large. Please upload a file under 16 MB.");
+      } else {
+        setError(
+          err.response?.data?.error || "Failed to process the register image."
+        );
+      }
     } finally {
       setLoading(false);
     }

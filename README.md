@@ -168,6 +168,7 @@ pip install flask opencv-python numpy Pillow   # test-only dependencies
 
 python backend/tests/test_signature_detection.py   # detection geometry
 python backend/tests/test_upload_endpoint.py       # HTTP contract, errors, cleanup
+python backend/tests/test_register_endpoints.py    # monthly summary + AttendIQ parsing
 python backend/tests/make_demo_sheet.py            # regenerate + verify the demo sheet
 ```
 
@@ -175,6 +176,7 @@ python backend/tests/make_demo_sheet.py            # regenerate + verify the dem
 |-----------|--------|
 | `test_signature_detection.py` | dot/tick/empty cells, row-splitting, `right`/`left`/`both` sides, header filtering, `.jpeg` path handling, path-traversal protection |
 | `test_upload_endpoint.py` | success shape, missing file → 400, corrupt file → 400, bad `side` → default, no names → `fail`, 17 MB → 413, temp files cleaned up |
+| `test_register_endpoints.py` | register parsing, debar threshold, anomaly classification bands, malformed-row recovery, error paths, cleanup |
 | `make_demo_sheet.py` | builds `3 Signature Sheet.png` and asserts all 8 rows are classified correctly |
 
 > ⚠️ These stub the OCR layer — real handwriting recognition still needs a

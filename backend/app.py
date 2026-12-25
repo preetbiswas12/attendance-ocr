@@ -344,9 +344,9 @@ def monthly_summary():
                 j = i + 1
                 while j < len(ocr_result):
                     part = ocr_result[j].strip()
-                    if attendance_pattern.match(ocr_result[j]):
+                    if attendance_pattern.match(part):
                         break
-                    if roll_pattern.match(ocr_result[j].strip().replace("|", "").replace(".", "")):
+                    if roll_pattern.match(part.replace("|", "").replace(".", "")):
                         break
                     if (
                         not attendance_mark_pattern.match(part)
@@ -356,9 +356,12 @@ def monthly_summary():
                         name_parts.append(part)
                     j += 1
                 name = " ".join(name_parts).strip()
-                if j < len(ocr_result) and attendance_pattern.match(ocr_result[j]):
+                had_fraction = j < len(ocr_result) and bool(attendance_pattern.match(ocr_result[j].strip()))
+                if had_fraction:
                     try:
-                        attended, total = map(int, attendance_pattern.match(ocr_result[j]).groups())
+                        attended, total = map(
+                            int, attendance_pattern.match(ocr_result[j].strip()).groups()
+                        )
                         percent = round((attended / total) * 100, 2) if total > 0 else 0
                         status = "Debarred" if percent < debar_percent else "OK"
                     except Exception:
@@ -370,7 +373,9 @@ def monthly_summary():
                         "percent": percent,
                         "status": status
                     })
-                i = j + 1
+                # If the scan stopped on the next roll number, resume there so a
+                # malformed row doesn't swallow the student below it.
+                i = j + 1 if had_fraction else j
             else:
                 i += 1
         if not students:
@@ -430,9 +435,12 @@ def ai_anomaly():
                         name_parts.append(part)
                     j += 1
                 name = " ".join(name_parts).strip()
-                if j < len(ocr_result) and attendance_pattern.match(ocr_result[j]):
+                had_fraction = j < len(ocr_result) and bool(attendance_pattern.match(ocr_result[j].strip()))
+                if had_fraction:
                     try:
-                        attended, total = map(int, attendance_pattern.match(ocr_result[j]).groups())
+                        attended, total = map(
+                            int, attendance_pattern.match(ocr_result[j].strip()).groups()
+                        )
                         percent = round((attended / total) * 100, 2) if total > 0 else 0
                     except Exception:
                         percent = None
@@ -466,7 +474,9 @@ def ai_anomaly():
                         "anomaly": anomaly if anomaly else "Normal",
                         "reason": reason
                     })
-                i = j + 1
+                # If the scan stopped on the next roll number, resume there so a
+                # malformed row doesn't swallow the student below it.
+                i = j + 1 if had_fraction else j
             else:
                 i += 1
         analysis_text = (

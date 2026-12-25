@@ -5,7 +5,7 @@ function DevelopersPage() {
   const devs = [
     { 
       name: "Vikas Kumar Jha", 
-      img: "/dev_pic/vikas.jpg", 
+      img: "/dev_pic/Vikas.jpg", 
       role: "Frontend & AttendIQ Module Developer",
       mail: "vikaskumarjha763@gmail.com"
     },

@@ -2,6 +2,8 @@ import React, { useState } from "react";
 import axios from "axios";
 import "../App.css";
 
+const API_URL = process.env.REACT_APP_API_URL || "http://localhost:5000";
+
 function AttendIQPage() {
   const [image, setImage] = useState(null);
   const [results, setResults] = useState([]);
@@ -28,7 +30,7 @@ function AttendIQPage() {
     data.append("file", image);
 
     try {
-      const res = await axios.post("http://localhost:5000/ai-anomaly", data);
+      const res = await axios.post(`${API_URL}/ai-anomaly`, data);
       if (res.data.status === "success") {
         setResults(res.data.students || []);
         setAnalysis(res.data.analysis || null);
@@ -36,7 +38,13 @@ function AttendIQPage() {
         setError(res.data.error || "Failed to analyze the image.");
       }
     } catch (err) {
-      setError("Failed to analyze the register image.");
+      if (err.response?.status === 413) {
+        setError("Image is too large. Please upload a file under 16 MB.");
+      } else {
+        setError(
+          err.response?.data?.error || "Failed to analyze the register image."
+        );
+      }
     } finally {
       setLoading(false);
     }
