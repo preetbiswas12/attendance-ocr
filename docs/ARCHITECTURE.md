@@ -18,27 +18,32 @@ How RegisAi turns a photo into an attendance decision.
 
 ## 1. System overview
 
-Two processes, no database, JSON over HTTP.
+React UI plus browser OCR worker, one Flask service, Master Sheet sessions in
+Turso (or local SQLite), JSON over HTTP.
 
 ```mermaid
 flowchart TB
-    subgraph Client["Browser — React 19 (CRA)"]
+    subgraph Client["Browser — React 19 (CRA) + Web Worker"]
         direction LR
-        R["React Router 7<br/>8 routes"]
+        R["React Router 7<br/>routes"]
         P["Page components<br/>useState + axios"]
-        R --> P
+        W["TrOCR worker<br/>Transformers.js · q8 WASM"]
+        R --> P --> W
     end
 
     subgraph Server["Python — Flask"]
         direction LR
-        E["3 endpoints<br/>/upload · /monthly-summary · /ai-anomaly"]
-        CV["OpenCV<br/>preprocess + ink analysis"]
-        OCR["EasyOCR<br/>text + boxes + confidence"]
+        E["/detect-lines · /upload · /roster<br/>/monthly-summary · /ai-anomaly<br/>/master-sessions · /health"]
+        CV["OpenCV<br/>preprocess · line boxes · ink analysis"]
         PY["stdlib re / json<br/>row parsing & rules"]
-        E --> CV --> OCR --> PY
+        DB[("Turso / SQLite<br/>master_sessions")]
+        E --> CV --> PY
+        E --> DB
     end
 
-    P -- "multipart/form-data" --> E
+    P -- "image" --> E
+    E -- "line boxes" --> W
+    W -- "file + lines JSON" --> E
     PY -- "application/json<br/>(+ base64 overlay JPEG)" --> P
 
     FS[("uploads/&lt;uuid&gt;.&lt;ext&gt;<br/>deleted in finally")]
@@ -47,6 +52,13 @@ flowchart TB
     style Client fill:#eef2ff,stroke:#4a4ae6
     style Server fill:#f0fdf4,stroke:#16a34a
 ```
+
+OCR runs in the browser: `POST /detect-lines` returns OpenCV text-line boxes,
+a Web Worker crops and reads them with `Xenova/trocr-small-handwritten`
+(quantized ONNX, WASM), and the resulting `lines` JSON is sent with the image
+to `/upload`, `/roster`, `/monthly-summary` or `/ai-anomaly`. The backend can
+still use EasyOCR as a fallback if it is installed locally and `lines` is
+omitted, but `backend/requirements.txt` no longer installs it or PyTorch.
 
 **Key property:** every upload is written under a server-generated UUID name
 and deleted in a `finally` block, so a crash mid-request never leaves files
@@ -58,45 +70,54 @@ behind and never lets a client choose a path.
 
 | File | Responsibility |
 |------|----------------|
-| `backend/app.py` | Everything server-side: app setup, file helpers, preprocessing, signature detection, register parsing, anomaly rules, endpoints |
+| `backend/app.py` | Everything server-side: app setup, file helpers, preprocessing, `/detect-lines` detector, signature detection, register parsing, anomaly rules, endpoints, production static serving |
+| `backend/db.py` | Master Sheet session storage (Turso via `libsql`, or SQLite fallback) |
+| `src/api.js` | API base URL (`REACT_APP_API_URL` in dev, same-origin in production) |
+| `src/ocr.js` | Browser OCR client: `/detect-lines`, canvas crops, Web Worker orchestration and progress |
+| `src/workers/ocrWorker.js` | Transformers.js `image-to-text` pipeline for `Xenova/trocr-small-handwritten` (`dtype: "q8"`, `device: "wasm"`) |
 | `src/App.js` | Route table |
 | `src/pages/MarkAttendancePage.js` | Signature scan UI, manual correction, message generation |
 | `src/pages/MonthlySummarizerPage.js` | Register table, CSV export, debarment notice |
 | `src/pages/AttendIQPage.js` | Anomaly table + summary |
-| `src/pages/Workplace.js` | Dashboard cards linking the three tools |
+| `src/pages/MasterSheetPage.js` | Roster upload, per-day uploads, fuzzy matching (missing roster students default absent; unmatched present names are added to the roster), consolidated/single-day export, cloud sync |
+| `src/pages/Workplace.js` | Dashboard cards linking the tools |
 
-There is no data layer — the API is stateless and the browser holds results
-until they're copied or exported.
+Only Master Sheet sessions are persisted (Turso/SQLite plus a `localStorage`
+copy); the other workflows keep results in the browser until copied/exported.
 
 ---
 
 ## 3. Request lifecycle
 
-`POST /upload` end to end.
+`POST /upload` end to end (browser OCR path).
 
 ```mermaid
 sequenceDiagram
-    participant F as MarkAttendancePage
+    participant F as MarkAttendancePage + ocr.js
+    participant W as TrOCR worker
+    participant L as /detect-lines
     participant A as /upload handler
-    participant H as file helpers
     participant C as OpenCV
-    participant O as EasyOCR
     participant D as detect_signatures()
 
-    F->>A: multipart (file, side)
-    A->>H: _save_upload(file)
-    H-->>A: uploads/uuid.ext
-    A->>C: preprocess_image(path)
-    C-->>A: processed path (or None → 400)
-    A->>D: detect_signatures(processed, original, side)
-    D->>O: readtext(detail=1)
-    O-->>D: [(bbox, text, conf)]
-    D->>D: filter names → rows → zones → ink
+    F->>L: multipart (file)
+    L->>C: preprocess_image + detect_text_lines
+    C-->>F: line boxes [{box}]
+    F->>W: cropped line images (one at a time)
+    W-->>F: text per line
+    F->>A: multipart (file, side, lines JSON)
+    A->>C: preprocess_image (or None → 400)
+    A->>D: detect_signatures(processed, original, side, ocr_rows)
+    D->>D: clean/filter names → rows → zones → ink
     D-->>A: {students, overlay}
     A-->>F: 200 {status, students, presentCount, totalCount, overlay}
     Note over A: finally → _cleanup(file, processed)
     F-->>UI: table + scan preview
 ```
+
+`/upload`, `/roster`, `/monthly-summary` and `/ai-anomaly` only call the
+optional server EasyOCR reader when `lines` is omitted. If neither is
+available they return a `400` explaining that browser OCR lines are required.
 
 The `finally` block runs on **every** path — success, `400`, and the
 `500` produced by the catch-all `except`.
@@ -105,14 +126,15 @@ The `finally` block runs on **every** path — success, `400`, and the
 
 ## 4. Image preprocessing
 
-Shared by all three endpoints.
+Shared by all image endpoints (`/detect-lines`, `/upload`, `/roster`,
+`/monthly-summary`, `/ai-anomaly`).
 
 ```mermaid
 flowchart LR
     A["cv2.imread<br/>grayscale"] --> B["GaussianBlur<br/>3×3"]
     B --> C["adaptiveThreshold<br/>GAUSSIAN · block 31 · C 15"]
     C --> D["_processed.ext<br/>written to disk"]
-    D --> E["OCR reads this"]
+    D --> E["detect_text_lines()<br/>line boxes for browser OCR"]
     D --> F["ink mask =<br/>bitwise_not(this)"]
 ```
 
@@ -125,8 +147,11 @@ Why this order:
    shadow across one corner still comes out as clean black-on-white. A global
    (Otsu) threshold would fail on uneven lighting.
 
-The output is used twice: EasyOCR reads it, and `bitwise_not` of it becomes the
-**ink mask** where ink = 255 and paper = 0.
+The output is used twice: `detect_text_lines()` finds the crops the browser
+worker reads (and the optional EasyOCR fallback would read it directly), while
+`bitwise_not` of it becomes the **ink mask** where ink = 255 and paper = 0.
+Preprocessing never resizes, so detected boxes and overlay coordinates match
+the original image.
 
 If `cv2.imread` returns `None` (corrupt file, wrong format), preprocessing
 returns `None` and the endpoint answers `400` instead of crashing.
@@ -141,7 +166,7 @@ flowchart TD
     B --> C{"cv2.imread readable?"}
     C -- no --> E1["400 · unsupported or corrupted image"]
     C -- yes --> D["Preprocess → binary image"]
-    D --> E["EasyOCR readtext detail=1<br/>→ (bbox, text, confidence)"]
+    D --> E["Browser TrOCR lines<br/>→ (bbox, text, confidence)"]
     E --> F{"any name candidates?"}
     F -- none --> E2["fail · no student names detected"]
     F -- ok --> G["Filter candidates → name lines"]
@@ -160,10 +185,36 @@ flowchart TD
     style N fill:#fee2e2,stroke:#dc2626
 ```
 
+### 5.0 Text-line detector and browser OCR
+
+`POST /detect-lines` (`detect_text_lines()`) is a small OpenCV projection
+detector:
+
+1. Binarize the processed image and subtract long horizontal/vertical rules
+   (morphological opening, kernel ≈ 1/22 of the shorter side), then drop tiny
+   specks and thin leftover rule fragments.
+2. Find horizontal bands of ink (row projection, merging gaps smaller than
+   ~0.4 % of height) and discard bands that are too short or too tall.
+3. Split each band at wide horizontal gaps (word spaces stay together; name
+   and signature columns separate). In tables, tall vertical rules are
+   detected and each cell becomes its own crop; single-character mark cells
+   (P/A/date columns) are skipped so TrOCR only reads roll, name and total.
+4. Grid-cell boxes are tightened to the ink extent and clipped inside the
+   table borders, so border lines never reach TrOCR as stray `I`/`(`/`)`.
+
+The browser (`src/ocr.js`) crops each box on a `<canvas>` (with a white
+margin, no extra source padding), converts the crop to grayscale (photos of
+paper carry a colour tint that makes TrOCR misread names), sends it to
+`src/workers/ocrWorker.js`, and runs `Xenova/trocr-small-handwritten` with
+`dtype: "q8"` and `device: "wasm"`. The model is cached by the browser after
+the first scan. Results are sent as the `lines` form field.
+
 ### 5.1 Filtering OCR output into name lines
 
-EasyOCR returns every text-looking thing in the image — including signatures
-it mistakes for words, and column headers. Four filters run in order:
+Browser lines (or EasyOCR fallback rows) contain every text-looking thing in
+the image — including signatures it mistakes for words, and column headers.
+The server cleans stray edge punctuation/brackets and runs four filters in
+order:
 
 ```mermaid
 flowchart TD
@@ -182,7 +233,8 @@ flowchart TD
 - **Header words** — `NAME_STOPWORDS` is matched *per word*, so
   `"Student Name"` is rejected because of `name`, while `"Anil Yadav"` passes.
 - **Line merging** — a signature OCR'd as `"Amit"` next to the real
-  `"Rahul Verma"` overlaps it vertically; only the higher-confidence box wins.
+  `"Rahul Verma"` overlaps it vertically; only the higher-confidence box wins
+  (browser lines all carry `0.9`, so the earlier left-hand name crop wins).
 - **Column alignment** — real names start at nearly the same x. Anything far
   off the median (a centred title, a scribble on the right) is dropped.
 
@@ -250,7 +302,7 @@ only the post-processing differs.
 
 ```mermaid
 flowchart TD
-    A["OCR lines (detail=0)"] --> B{"line is digits only<br/>after stripping | and . ?"}
+    A["OCR tokens<br/>(browser lines normalized)"] --> B{"line is digits only<br/>after stripping | and . ?"}
     B -- no --> Z["i += 1 · next line"] --> B
     B -- yes --> C["roll = line"]
     C --> D["scan forward collecting<br/>name parts: alphabetic, no '/'<br/>stop at next roll or a ratio"]
@@ -269,6 +321,10 @@ flowchart TD
 
 Behavioural notes:
 
+- Browser OCR tokens are cleaned before parsing: edge brackets/quotes are
+  stripped, explicit ratios like `8|10` become `8/10`, and TrOCR-collapsed
+  fractions such as `610` → `6/10` or `4110` → `4/10` are recovered using
+  their position after a name (so roll `110` is not mistaken for `1/10`).
 - The ratio pattern is **unanchored**, so `12/05/2026` or a page number can
   match as an attendance ratio — see [known gaps](#11-known-gaps--extension-points).
 - Rows that don't parse are **silently dropped**; the endpoint returns
@@ -318,7 +374,7 @@ stateDiagram-v2
     Saved --> BadImage: imread → None
     Saved --> Preprocessed: preprocess_image()
     BadImage --> [*]: 400 + cleanup
-    Preprocessed --> Ocr: readtext()
+    Preprocessed --> Ocr: parse lines / readtext fallback
     Ocr --> NoNames: no name lines
     Ocr --> Scored: names found
     NoNames --> [*]: fail + cleanup
@@ -334,6 +390,8 @@ stateDiagram-v2
 | Missing file / empty filename | `400 {"error": ...}` |
 | Non-image or corrupt payload | `400 {"status":"fail"}` — checked before preprocessing |
 | No readable names | `200 {"status":"fail", "error": ...}` (the UI treats non-`success` as an error) |
+| Malformed `lines` JSON | `400 {"status":"fail", "error": "lines must be valid JSON."}` |
+| No `lines` and no EasyOCR fallback | `400 {"status":"fail", "error": "Server OCR is not installed. Send browser OCR lines with the request."}` |
 | Anything else | `500 {"status":"fail"}` + `log.exception` — no traceback in the response |
 | Upload > 16 MB | `413` from Flask `MAX_CONTENT_LENGTH` |
 | Temp files | deleted in `finally` on every path |
@@ -369,7 +427,10 @@ All at the top of `backend/app.py`.
 | `NAME_STOPWORDS` | header words | more header variants rejected | headers may become phantom students |
 | column-alignment tolerance | `15 %` of width | more stray lines survive as rows | tight/centred columns get pruned |
 | `MAX_CONTENT_LENGTH` | `16 MB` | bigger photos accepted | large phone photos rejected |
-| OCR `detail` | `1` for `/upload`, `0` elsewhere | — | `detail=1` also yields confidences, which is what `MIN_NAME_CONF` consumes |
+| OCR `detail` (EasyOCR fallback only) | `1` for `/upload`, `0` elsewhere | — | `detail=1` also yields confidences, which is what `MIN_NAME_CONF` consumes |
+| TrOCR model (`src/workers/ocrWorker.js`) | `Xenova/trocr-small-handwritten`, `q8`, `wasm` | `max_new_tokens=48`, `num_beams=1` | ~64 MB cached browser download |
+| Line detector kernel (`detect_text_lines`) | ≈ shorter side / 22 | catches longer rules but may eat long strokes | shorter rules may glue rows |
+| Grid-cell mark filter | ink span < 0.8 × band height | risks dropping short rolls/totals | extra TrOCR calls on single P/A marks |
 
 **If people are wrongly marked absent:** lower `MIN_MARK_BLOB` to `2`, or widen
 the zone (`side=both`).
@@ -383,11 +444,12 @@ and make sure the sheet has no ruled lines in the signature column.
 
 | Gap | Where it bites | Extension |
 |-----|----------------|-----------|
-| Ruled lines / table borders in the signature column | every cell contains ink → everyone present | detect long horizontal/vertical lines with Hough or morphological opening and subtract them from the ink mask |
-| OCR accuracy on real handwriting is unverified | tests stub EasyOCR | run `backend/tests` with the real reader, add a fixture set of photographed sheets |
+| Ruled lines / table borders in the signature column | the ink check still counts the rule → everyone present | subtract detected rules from the ink mask too |
+| OCR accuracy on real handwriting is unverified | tests stub both OCR paths; TrOCR reads one cropped line and may hallucinate on signature scribbles | run in a real browser, add a fixture set of photographed sheets, keep manual corrections |
+| Browser OCR needs CDN/model network on first use | offline/intranet deployments fail until cached | self-host the ONNX model and WASM runtime under `public/` |
 | Rows dropped without notice (monthly/AttendIQ) | a partial table looks complete | return `skipped` and render it in the UI |
 | Unanchored `attended/total` regex | dates and page numbers match | anchor the pattern and require `total` to be plausible |
 | Thresholds duplicated in 3 places | changing the bar means editing 3 files | one `THRESHOLDS` config returned to the client |
-| No persistence | refreshing loses results | SQLite + a class roster; then signature verification becomes possible |
+| Only Master Sheet sessions persist | other workflows lose results on refresh | persist parsed results too; then signature verification becomes possible |
 | Single parser duplicated across two endpoints | the two already drift (`attendance_mark_pattern` differs) | extract `parse_register()` |
 | No auth, open CORS | unsafe beyond localhost | API key / session auth + an origin allow-list |

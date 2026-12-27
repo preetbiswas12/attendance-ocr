@@ -26,6 +26,8 @@ yarn-error.log*
 __pycache__/
 *.py[cod]
 backend/uploads/
+*.db
+.env
 
 # generated intermediates
 *_processed.jpg

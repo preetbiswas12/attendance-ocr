@@ -1,13 +1,14 @@
 import React, { useState } from "react";
 import axios from "axios";
 import "../App.css";
-
-const API_URL = process.env.REACT_APP_API_URL || "http://localhost:5000";
+import API_URL from "../api";
+import { recognizeSheet } from "../ocr";
 
 function AttendIQPage() {
   const [image, setImage] = useState(null);
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMsg, setLoadingMsg] = useState("");
   const [error, setError] = useState("");
   const [analysis, setAnalysis] = useState(null);
 
@@ -22,6 +23,7 @@ function AttendIQPage() {
       return;
     }
     setLoading(true);
+    setLoadingMsg("");
     setError("");
     setResults([]);
     setAnalysis(null);
@@ -30,7 +32,12 @@ function AttendIQPage() {
     data.append("file", image);
 
     try {
-      const res = await axios.post(`${API_URL}/ai-anomaly`, data);
+      const lines = await recognizeSheet(image, setLoadingMsg);
+      data.append("lines", JSON.stringify(lines));
+      setLoadingMsg("Analyzing attendance patterns…");
+      const res = await axios.post(`${API_URL}/ai-anomaly`, data, {
+        timeout: 180000,
+      });
       if (res.data.status === "success") {
         setResults(res.data.students || []);
         setAnalysis(res.data.analysis || null);
@@ -42,11 +49,14 @@ function AttendIQPage() {
         setError("Image is too large. Please upload a file under 16 MB.");
       } else {
         setError(
-          err.response?.data?.error || "Failed to analyze the register image."
+          err.response?.data?.error ||
+            err.message ||
+            "Failed to analyze the register image."
         );
       }
     } finally {
       setLoading(false);
+      setLoadingMsg("");
     }
   };
 
@@ -73,7 +83,8 @@ function AttendIQPage() {
 
       {loading && (
         <div className="processing-caption">
-          Please wait while we analyze your image. This may take a few moments.
+          {loadingMsg ||
+            "Please wait while we analyze your image. This may take a few moments."}
         </div>
       )}
 

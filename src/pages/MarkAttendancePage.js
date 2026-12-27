@@ -1,8 +1,8 @@
 import React, { useState } from "react";
 import axios from "axios";
 import "../App.css";
-
-const API_URL = process.env.REACT_APP_API_URL || "http://localhost:5000";
+import API_URL from "../api";
+import { recognizeSheet } from "../ocr";
 
 function MarkAttendancePage() {
   const [form, setForm] = useState({
@@ -15,6 +15,7 @@ function MarkAttendancePage() {
   const [students, setStudents] = useState([]);
   const [overlay, setOverlay] = useState("");
   const [loading, setLoading] = useState(false);
+  const [loadingMsg, setLoadingMsg] = useState("");
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
   const [attendanceMsg, setAttendanceMsg] = useState("");
@@ -50,10 +51,15 @@ function MarkAttendancePage() {
 
     try {
       setLoading(true);
+      setLoadingMsg("");
       setError("");
       setStudents([]);
       setOverlay("");
       setAttendanceMsg("");
+
+      const lines = await recognizeSheet(image, setLoadingMsg);
+      data.append("lines", JSON.stringify(lines));
+      setLoadingMsg("Checking signature cells…");
 
       const res = await axios.post(`${API_URL}/upload`, data, { timeout: 180000 });
 
@@ -70,13 +76,15 @@ function MarkAttendancePage() {
       } else {
         setError(
           err.response?.data?.error ||
+            err.message ||
             "Could not reach the backend. Make sure it is running on " +
-              API_URL +
+              (API_URL || window.location.origin) +
               "."
         );
       }
     } finally {
       setLoading(false);
+      setLoadingMsg("");
     }
   };
 
@@ -184,7 +192,8 @@ function MarkAttendancePage() {
             fontWeight: 500,
           }}
         >
-          Please wait while we scan the sheet. This may take a few moments.
+          {loadingMsg ||
+            "Please wait while we scan the sheet. This may take a few moments."}
         </div>
       )}
 

@@ -8,6 +8,7 @@ import MarkAttendancePage from './pages/MarkAttendancePage.js';
 import DevelopersPage from "./pages/DevelopersPage";
 import MonthlySummarizerPage from './pages/MonthlySummarizerPage';
 import AiAnomalyPage from './pages/AttendIQPage.js';
+import MasterSheetPage from './pages/MasterSheetPage.js';
 import "./App.css";
 
 function App() {
@@ -21,6 +22,7 @@ function App() {
         <Route path="/mark-attendance" element={<MarkAttendancePage />} />
         <Route path="/monthly-summary" element={<MonthlySummarizerPage />} />
         <Route path="/attendiq" element={<AiAnomalyPage />} />
+        <Route path="/master-sheet" element={<MasterSheetPage />} />
         <Route path="/developers" element={<DevelopersPage />} />
       </Routes>
     </Router>

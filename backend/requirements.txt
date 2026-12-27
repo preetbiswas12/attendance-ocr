@@ -1,6 +1,7 @@
 flask>=3.0
 flask-cors>=4.0
-easyocr>=1.7
-opencv-python>=4.8
+opencv-python-headless>=4.8
 numpy>=1.24
 Pillow>=10.0
+gunicorn>=21.2
+libsql>=0.1

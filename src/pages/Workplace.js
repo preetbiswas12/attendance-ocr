@@ -25,6 +25,13 @@ function AttendanceDashboardPage() {
       title: "AttendIQ", 
       desc: "Leverage AI analytics to detect irregularities and ensure data integrity. Smarter, safer insights at your fingertips.", 
       route: "/attendiq"
+    },
+    {
+      key: "master",
+      icon: "🗂️",
+      title: "Master Sheet",
+      desc: "Upload a roster once, mark each day from its signature sheet, and get a consolidated attendance sheet for any date range or single day.",
+      route: "/master-sheet"
     }
   ];
 

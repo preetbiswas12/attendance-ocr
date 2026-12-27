@@ -29,9 +29,11 @@ npm start
 Open <http://localhost:3000>. The **Welcome → Dashboard (`/Workplace`)** page
 has the three tool cards.
 
-> The first backend start downloads EasyOCR's model and installs PyTorch —
-> allow a few minutes. You'll see ` * Running on http://127.0.0.1:5000` when
-> it's ready.
+> The backend starts in seconds — it only needs Flask and OpenCV (no PyTorch
+> and no EasyOCR model). The **first scan** downloads the quantized TrOCR
+> model (~64 MB) into the browser cache and the ONNX WASM runtime from
+> jsDelivr, so allow extra time for that first scan. Use a recent Chrome,
+> Edge, Firefox or Safari with WebAssembly and Web Workers.
 
 ---
 
@@ -44,7 +46,7 @@ flowchart TD
     A["Open Mark Attendance"] --> B["Fill class, section, date"]
     B --> C["Choose the signature column side<br/>right of name · left of name · both"]
     C --> D["Upload the photo"]
-    D --> E["Processing… (up to 3 min on first run)"]
+    D --> E["Detect lines → browser TrOCR reads each line<br/>(first scan downloads the model) → ink scan"]
     E --> F{"Names found?"}
     F -- no --> G["Red error → retake the photo<br/>names must be clear and horizontal"] --> C
     F -- yes --> H["Review the table:<br/># · Name · Marks Found · Status"]
@@ -63,7 +65,9 @@ flowchart TD
 2. **Signature column side** — where the marks sit *relative to the name*.
    If everyone shows absent, this is the first thing to change.
 3. **Upload & Detect Signatures** — the button label switches to
-   *Processing…* while OCR runs.
+   *Processing…* while OCR runs, with progress text (`Detecting text lines…`,
+   `Loading OCR model (first time only)…`, `Reading line 3 of 15…`,
+   `Checking signature cells…`).
 4. **Review** — three columns:
    - *Marks Found*: `2 mark(s)` (distinct blobs), `faint ink` (pixels but no
      blob big enough), or `—` (nothing).
@@ -90,7 +94,7 @@ Turns a register photo into a percentage table and a debarment notice.
 flowchart TD
     A["Open Monthly Summarizer"] --> B["Fill class, section, month<br/>and the debar threshold (default 75%)"]
     B --> C["Upload a photo of the register"]
-    C --> D["OCR → roll / name / attended-total rows"]
+    C --> D["Detect lines → browser TrOCR →<br/>roll / name / attended-total rows"]
     D --> E{"Any rows parsed?"}
     E -- no --> F["'Failed to extract from register'<br/>check image quality and format"] --> C
     E -- yes --> G["Table: Roll · Name · Attendance % · Status"]
@@ -124,7 +128,7 @@ Classifies each student by attendance band.
 ```mermaid
 flowchart TD
     A["Open AttendIQ"] --> B["Upload a register photo"]
-    B --> C["OCR → percent per student"]
+    B --> C["Detect lines → browser TrOCR →<br/>percent per student"]
     C --> D{"Any rows parsed?"}
     D -- no --> E["Error → retake photo"] --> B
     D -- yes --> F["Table: Roll · Name · % ·<br/>Prediction · Need · Reason"]
@@ -144,6 +148,45 @@ flowchart TD
 independent of the debar threshold you type elsewhere.
 
 > AttendIQ is rule-based (if/else on the percentage), not a trained model.
+
+---
+
+## Workflow D — Master Sheet (multi-day sessions)
+
+For seminars, workshops or any session where the same roster is marked on
+several days.
+
+```mermaid
+flowchart TD
+    A["Open Master Sheet"] --> B["Setup tab:<br/>name, start date, number of days, signature side"]
+    B -. "session syncs to cloud" .-> S[("Turso / local DB")]
+    B --> C["Upload roster sheet → extract names"]
+    C --> D["Edit / paste / add names → Create Session"]
+    D --> E["Mark a Day tab:<br/>pick a date, upload that day's signature sheet"]
+    E --> F["Names are fuzzy-matched to the roster"]
+    F --> G["Review toggles, fix any rows, Save Day Attendance"]
+    G --> H["Master Sheet tab:<br/>all-days matrix or a single day"]
+    H --> I["Export Consolidated CSV / Day CSV"]
+```
+
+- **Setup & Roster** — choose the start date and number of days (1–60). The day
+  list is generated consecutively from the start date. The roster can be
+  extracted from a sheet image, pasted (one name per line) or edited by hand.
+- **Mark a Day** — each day is uploaded separately. Detected present names are
+  fuzzy-matched to the roster. If a present name is not on the roster (for
+  example, a student added by hand at the end of the sheet), it is listed as a
+  new name and added to the roster with Present status when the day is saved.
+  Roster students who do not appear on that day's sheet default to Absent. You
+  can always toggle any student Present/Absent before saving. Saved days can be
+  deleted and re-uploaded.
+- **Master Sheet** — `View` switches between the consolidated range (one column
+  per date, `P`/`A`/`—`, totals and percentage using marked days only) and any
+  single day. Both views export to CSV.
+- The session (roster, dates, saved days) is stored in the browser's
+  `localStorage` and synced to the backend (Turso on the deployed app, or a
+  local file in development). The summary bar shows **Saved to cloud** or
+  **Saved on this device** if the server is unreachable. Use **Start New
+  Session** in the Setup tab to reset both.
 
 ---
 
@@ -211,7 +254,11 @@ flipped.
 | *"Failed to extract from register"* | wrong image (e.g. `1 Attendance.png`), or no `x/y` column | use a register that has `attended/total` |
 | Rows missing from the register table | those rows didn't parse (roll → name → ratio out of order) | compare with the paper register before trusting the table |
 | `413` / upload rejected | file over 16 MB | downscale the photo |
-| Backend very slow on first request | model download / lazy load | wait for the first response; later requests are fast |
+| First scan is slow | browser is downloading the ~64 MB TrOCR model + WASM runtime | wait once; the browser caches both, later scans are much faster |
+| *"Browser OCR is not supported…"* | old browser or Web Workers disabled | use a current Chrome, Edge, Firefox or Safari over `http://localhost` or HTTPS |
+| *"No text lines detected…"* | blank/blurred photo or writing not horizontal | retake with clear, horizontal writing filling the frame |
+| OCR model fails to load | no internet access to Hugging Face / `cdn.jsdelivr.net` | connect to the internet for the first scan; for an offline deployment self-host the model and WASM files |
+| OCR reads a name or `attended/total` oddly | TrOCR line-recognition slip (e.g. `6/10` read without the slash) | the server fixes common slash/bracket artifacts; check the table and edit/correct before submitting |
 | CSV opens with broken columns | a name contains a comma | fix the cell in Excel, or clean the OCR name |
 | React can't reach a non-localhost API | hardcoded origin | start with `REACT_APP_API_URL=http://<host>:5000 npm start` |
 
@@ -221,8 +268,16 @@ flipped.
 
 **Does it store my photos?**
 No. Files are written to `uploads/<uuid>` and deleted in a `finally` block
-before the response returns. Nothing is persisted — refresh the page and the
-results are gone.
+before the response returns. Results live in the browser until copied or
+exported; only Master Sheet sessions (roster, dates and marked days — not the
+photos) are saved to `localStorage` and the backend (Turso/SQLite).
+
+**Does OCR run on the server?**
+No. The server's `/detect-lines` endpoint finds text-line boxes with OpenCV;
+your browser crops them and runs TrOCR Small Handwritten (Transformers.js, q8
+ONNX WASM) in a Web Worker, then sends the text boxes with the image. The
+server only does OpenCV ink checks and parsing. An optional EasyOCR fallback
+exists for requests that omit `lines`, but it is not installed by default.
 
 **Can I trust it without checking?**
 Treat it as a first draft. The scan preview exists so you can audit it in a few
@@ -242,10 +297,12 @@ AttendIQ *Need* column and its classification bands are fixed at 75 % in
 `backend/app.py` — see [Tuning constants](ARCHITECTURE.md#10-tuning-constants).
 
 **Can I run the tests without installing PyTorch?**
-Yes — the suite stubs EasyOCR:
+Yes — PyTorch/EasyOCR is not a dependency at all; the suite stubs the OCR
+layers:
 
 ```bash
-pip install flask opencv-python numpy Pillow
+pip install flask opencv-python-headless numpy Pillow
 python backend/tests/test_signature_detection.py
 python backend/tests/test_upload_endpoint.py
+python backend/tests/test_detect_lines_endpoint.py
 ```

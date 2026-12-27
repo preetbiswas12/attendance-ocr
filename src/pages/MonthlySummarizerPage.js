@@ -1,8 +1,8 @@
 import React, { useState } from "react";
 import axios from "axios";
 import "../App.css";
-
-const API_URL = process.env.REACT_APP_API_URL || "http://localhost:5000";
+import API_URL from "../api";
+import { recognizeSheet } from "../ocr";
 
 function MonthlySummarizerPage() {
   const [form, setForm] = useState({
@@ -10,6 +10,7 @@ function MonthlySummarizerPage() {
   const [image, setImage] = useState(null);
   const [detailedResults, setDetailedResults] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMsg, setLoadingMsg] = useState("");
   const [error, setError] = useState("");
   const [exporting, setExporting] = useState(false);
   const [debarMsg, setDebarMsg] = useState("");
@@ -37,9 +38,15 @@ function MonthlySummarizerPage() {
 
     try {
       setLoading(true);
+      setLoadingMsg("");
       setError("");
       setDebarMsg("");
-      const res = await axios.post(`${API_URL}/monthly-summary`, data);
+      const lines = await recognizeSheet(image, setLoadingMsg);
+      data.append("lines", JSON.stringify(lines));
+      setLoadingMsg("Parsing attendance register…");
+      const res = await axios.post(`${API_URL}/monthly-summary`, data, {
+        timeout: 180000,
+      });
 
       if (res.data.status === 'success') {
         setDetailedResults(res.data.results || []);
@@ -54,11 +61,14 @@ function MonthlySummarizerPage() {
         setError("Image is too large. Please upload a file under 16 MB.");
       } else {
         setError(
-          err.response?.data?.error || "Failed to process the register image."
+          err.response?.data?.error ||
+            err.message ||
+            "Failed to process the register image."
         );
       }
     } finally {
       setLoading(false);
+      setLoadingMsg("");
     }
   };
 
@@ -157,7 +167,8 @@ function MonthlySummarizerPage() {
 
       {loading && (
         <div className="processing-caption">
-          Please wait while we process your image. This may take a few moments.
+          {loadingMsg ||
+            "Please wait while we process your image. This may take a few moments."}
         </div>
       )}
 
