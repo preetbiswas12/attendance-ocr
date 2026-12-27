@@ -178,10 +178,18 @@ Turso values. Paste them and apply.
 | Build Command | `npm ci --no-audit --no-fund && npm run build && pip install -r backend/requirements.txt` |
 | Start Command | `gunicorn --chdir backend app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 300` |
 | Health Check Path | `/health` |
-| Env vars | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (and `PYTHON_VERSION=3.12.8`) |
+| Env vars | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` |
 
 Notes:
 
+- Node and Python versions are pinned in `.node-version` (`24.22.2`) and
+  `.python-version` (`3.12.8`), so Render picks the tested versions even on a
+  manually created service.
+- If your Render build command is only `npm run build`, the build wrapper
+  (`scripts/build.js`) automatically runs `npm ci` and installs
+  `backend/requirements.txt` before building the React app. The full build
+  command above is still recommended. Make sure the **Start Command** is set to
+  the gunicorn command above (including `--chdir backend`).
 - OCR runs in the user's browser (TrOCR via Transformers.js), so the server
   only handles OpenCV preprocessing, line detection and ink checks. `workers 1
   --threads 4` keeps the small Render instance within its RAM limit.
