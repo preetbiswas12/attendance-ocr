@@ -25,6 +25,7 @@ from db import (  # noqa: E402
     load_master_session,
     save_master_session,
 )
+from schedule_parser import parse_schedule_file  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("regisai")
@@ -175,14 +176,6 @@ _TOKEN_EDGE_CHARS = "()[]{}<>\"'“”‘’.,;:!?*~`"
 _EDGE_NOISE = {"i", "l", "|", "!", "1"}
 
 
-def _clean_token(token):
-    """Strip OCR border noise like ``( 101`` / ``8/10,`` around one token."""
-    cleaned = token.strip().strip(_TOKEN_EDGE_CHARS)
-    if cleaned.lower() in {"i", "l", "|", "!"} and len(cleaned) == 1:
-        return ""
-    return cleaned
-
-
 def _clean_line_text(text):
     """Clean one OCR line for name extraction."""
     cleaned = " ".join(str(text or "").split()).strip(_TOKEN_EDGE_CHARS)
@@ -192,60 +185,6 @@ def _clean_line_text(text):
     while words and words[-1].lower() in _EDGE_NOISE and len(words[-1]) == 1:
         words.pop()
     return " ".join(words).strip(_TOKEN_EDGE_CHARS)
-
-
-def _collapsed_fraction(token):
-    """Recover ``a/b`` when TrOCR drops or misreads the slash.
-
-    Handles common cases like ``610`` -> ``6/10``, ``9110`` -> ``9/10`` and
-    ``4110`` -> ``4/10`` for a total of 10. Context (previous token is a name,
-    next is not) is checked by the caller.
-    """
-    if not token.isdigit() or len(token) < 3 or not token.endswith("10"):
-        return None
-    prefix = token[:-2]
-    if len(prefix) == 1:
-        return f"{prefix}/10" if 1 <= int(prefix) <= 10 else None
-    if len(prefix) == 2:
-        if prefix.endswith("1") and 1 <= int(prefix[:-1]) <= 10:
-            return f"{int(prefix[:-1])}/10"
-        if 1 <= int(prefix) <= 10:
-            return f"{int(prefix)}/10"
-        return None
-    if len(prefix) == 3:
-        head = prefix[:-1]
-        if head.isdigit() and 1 <= int(head) <= 10:
-            return f"{int(head)}/10"
-    return None
-
-
-def _ocr_tokens_from_lines(rows):
-    """Flatten OCR lines into the word sequence the register parsers expect."""
-    tokens = []
-    for _, text, _ in rows:
-        normalised = re.sub(r"(\d+)\s*[/|\\]\s*(\d+)", r"\1/\2", text)
-        for raw_token in normalised.split():
-            tok = _clean_token(raw_token)
-            if tok:
-                tokens.append(tok)
-
-    # TrOCR sometimes drops the slash in "6/10" (reads "610"); use position
-    # in the row to tell a collapsed fraction apart from a roll number.
-    out = []
-    for idx, tok in enumerate(tokens):
-        if "/" not in tok and tok.isdigit():
-            nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ""
-            prev = out[-1] if out else ""
-            looks_like_fraction = (
-                any(c.isalpha() for c in prev)
-                and (not nxt or not any(c.isalpha() for c in nxt))
-            )
-            if looks_like_fraction:
-                recovered = _collapsed_fraction(tok)
-                if recovered:
-                    tok = recovered
-        out.append(tok)
-    return out
 
 
 def detect_text_lines(processed_path):
@@ -401,8 +340,8 @@ def detect_text_lines(processed_path):
             if not in_grid and (b - a) < band_h:
                 continue
             # In a table grid, skip single-character mark cells (the P/A/date
-            # columns): TrOCR would spend seconds per tick and the parsers
-            # only need roll, name and the attended/total column.
+            # columns): TrOCR would spend seconds per tick and the roster /
+            # signature check only needs the name column.
             ink_lo, ink_hi = a, b
             core_a, core_b = a, b
             if in_grid:
@@ -773,218 +712,58 @@ def roster_upload():
         _cleanup(file_path, processed_path)
 
 
-# =================== MONTHLY SUMMARY ENDPOINT ===================
-@app.route('/monthly-summary', methods=['POST'])
-def monthly_summary():
+# =================== SCHEDULE (EXCEL / CSV) PARSER ENDPOINT ===================
+SCHEDULE_EXTENSIONS = (".xlsx", ".xlsm", ".xltx", ".xltm", ".xls", ".csv", ".tsv")
+
+
+@app.route('/parse-schedule', methods=['POST'])
+def parse_schedule_endpoint():
+    """Parse a timetable Excel/CSV file into dates, sessions and roster names."""
     if 'file' not in request.files:
         return jsonify({'error': 'No file part'}), 400
     file = request.files['file']
     if not file.filename:
         return jsonify({'error': 'No selected file'}), 400
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in SCHEDULE_EXTENSIONS:
+        return jsonify({
+            'status': 'fail',
+            'error': 'Upload an Excel (.xlsx, .xls) or CSV (.csv) schedule file.',
+        }), 400
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    file_path = os.path.join(UPLOAD_DIR, uuid.uuid4().hex + ext)
     try:
-        debar_percent = float(request.form.get('debarPercent', 75))
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Debar percent must be a number.'}), 400
-
-    try:
-        ocr_rows = _parse_lines_field()
-    except ValueError as exc:
-        return jsonify({'status': 'fail', 'error': str(exc)}), 400
-
-    file_path = _save_upload(file)
-    processed_path = None
-    try:
-        processed_path = preprocess_image(file_path)
-        if processed_path is None:
-            return jsonify({'status': 'fail', 'error': 'Unsupported or corrupted image.'}), 400
-        if ocr_rows is None:
-            ocr_result = get_reader().readtext(processed_path, detail=0, paragraph=False)
-        else:
-            ocr_result = _ocr_tokens_from_lines(ocr_rows)
-        log.info("OCR Result (monthly-summary): %s", ocr_result)
-        students = []
-        i = 0
-        roll_pattern = re.compile(r"^\d+$")
-        attendance_pattern = re.compile(r"(\d+)\s*[/|\-]\s*(\d+)")
-        attendance_mark_pattern = re.compile(r"^[PAHBDF/|\s]+$", re.IGNORECASE)
-        while i < len(ocr_result):
-            roll_match = roll_pattern.match(ocr_result[i].strip().replace("|", "").replace(".", ""))
-            if roll_match:
-                roll = roll_match.group()
-                name_parts = []
-                percent = None
-                status = "OK"
-                j = i + 1
-                while j < len(ocr_result):
-                    part = ocr_result[j].strip()
-                    if attendance_pattern.match(part):
-                        break
-                    if roll_pattern.match(part.replace("|", "").replace(".", "")):
-                        break
-                    if (
-                        not attendance_mark_pattern.match(part)
-                        and not "/" in part
-                        and sum(c.isalpha() for c in part) >= max(2, len(part) // 2)
-                    ):
-                        name_parts.append(part)
-                    j += 1
-                name = " ".join(name_parts).strip()
-                had_fraction = j < len(ocr_result) and bool(attendance_pattern.match(ocr_result[j].strip()))
-                if had_fraction:
-                    try:
-                        attended, total = map(
-                            int, attendance_pattern.match(ocr_result[j].strip()).groups()
-                        )
-                        percent = round((attended / total) * 100, 2) if total > 0 else 0
-                        status = "Debarred" if percent < debar_percent else "OK"
-                    except Exception:
-                        percent = None
-                if name and percent is not None:
-                    students.append({
-                        "roll": roll,
-                        "name": name,
-                        "percent": percent,
-                        "status": status
-                    })
-                # If the scan stopped on the next roll number, resume there so a
-                # malformed row doesn't swallow the student below it.
-                i = j + 1 if had_fraction else j
-            else:
-                i += 1
-        if not students:
-            return jsonify({'status': 'fail', 'error': 'Failed to extract from register. Please check image quality and format.'})
-        return jsonify({'status': 'success', 'results': students, 'detected': len(students)})
-    except RuntimeError as exc:
-        return jsonify({'status': 'fail', 'error': str(exc)}), 400
-    except Exception:
-        log.exception("monthly summary failed")
-        return jsonify({'status': 'fail', 'error': 'Could not process the image.'}), 500
-    finally:
-        _cleanup(file_path, processed_path)
-
-
-# =================== AI ANOMALY ENDPOINT ===================
-@app.route('/ai-anomaly', methods=['POST'])
-def ai_anomaly():
-    if 'file' not in request.files:
-        return jsonify({'error': 'No file part'}), 400
-    file = request.files['file']
-    if not file.filename:
-        return jsonify({'error': 'No selected file'}), 400
-
-    try:
-        ocr_rows = _parse_lines_field()
-    except ValueError as exc:
-        return jsonify({'status': 'fail', 'error': str(exc)}), 400
-
-    file_path = _save_upload(file)
-    processed_path = None
-    try:
-        processed_path = preprocess_image(file_path)
-        if processed_path is None:
-            return jsonify({'status': 'fail', 'error': 'Unsupported or corrupted image.'}), 400
-        if ocr_rows is None:
-            ocr_result = get_reader().readtext(processed_path, detail=0, paragraph=False)
-        else:
-            ocr_result = _ocr_tokens_from_lines(ocr_rows)
-        students = []
-        roll_pattern = re.compile(r"^\d+$")
-        attendance_pattern = re.compile(r"(\d+)\s*[/|\-]\s*(\d+)")
-        attendance_mark_pattern = re.compile(r"^[PAHBDFMEC/|\s]+$", re.IGNORECASE)
-        i = 0
-        while i < len(ocr_result):
-            roll_match = roll_pattern.match(ocr_result[i].strip().replace("|", "").replace(".", ""))
-            if roll_match:
-                roll = roll_match.group()
-                name_parts = []
-                marks_list = []
-                percent = None
-                anomaly = None
-                reason = ""
-                j = i + 1
-                # --- Extract name and attendance marks ---
-                while j < len(ocr_result):
-                    part = ocr_result[j].strip()
-                    if attendance_pattern.match(part):
-                        break
-                    if roll_pattern.match(part.replace("|", "").replace(".", "")):
-                        break
-                    if attendance_mark_pattern.match(part):
-                        marks_list.extend([x.strip().upper() for x in re.split(r'[|/,\s]+', part) if x.strip()])
-                    elif (
-                        not "/" in part
-                        and sum(c.isalpha() for c in part) >= max(2, len(part) // 2)
-                    ):
-                        name_parts.append(part)
-                    j += 1
-                name = " ".join(name_parts).strip()
-                had_fraction = j < len(ocr_result) and bool(attendance_pattern.match(ocr_result[j].strip()))
-                if had_fraction:
-                    try:
-                        attended, total = map(
-                            int, attendance_pattern.match(ocr_result[j].strip()).groups()
-                        )
-                        percent = round((attended / total) * 100, 2) if total > 0 else 0
-                    except Exception:
-                        percent = None
-                # --- AI Anomaly Detection Logic ---
-                if percent is not None:
-                    if percent <= 60:
-                        if any("M" in m for m in marks_list):
-                            anomaly = "Medical Case"
-                            reason = "Frequent medical leaves detected."
-                        else:
-                            anomaly = "Medical Case"
-                            reason = "Low attendance, possibly due to medical reasons."
-                    elif 60 < percent < 70:
-                        if any("E" in m or "PART" in m for m in marks_list):
-                            anomaly = "Participation Case"
-                            reason = "Participation in events detected."
-                        else:
-                            anomaly = "Participation Case"
-                            reason = "Low attendance, possibly due to participation in events."
-                    elif 70 <= percent < 75:
-                        anomaly = "Low Attendance"
-                        reason = "Consistently low attendance, no special reason detected."
-                    elif percent >= 75:
-                        anomaly = "Normal"
-                        reason = "Attendance is regular."
-                if name and percent is not None:
-                    students.append({
-                        "roll": roll,
-                        "name": name,
-                        "percent": percent,
-                        "anomaly": anomaly if anomaly else "Normal",
-                        "reason": reason
-                    })
-                # If the scan stopped on the next roll number, resume there so a
-                # malformed row doesn't swallow the student below it.
-                i = j + 1 if had_fraction else j
-            else:
-                i += 1
-        analysis_text = (
-            "AI Analysis Summary:\n"
-            f"Total students: {len(students)}\n"
-            f"Medical cases (<=60%): {sum(1 for s in students if s['anomaly'] == 'Medical Case')}\n"
-            f"Participation cases (60-70%): {sum(1 for s in students if s['anomaly'] == 'Participation Case')}\n"
-            f"Low attendance (70-74.99%): {sum(1 for s in students if s['anomaly'] == 'Low Attendance')}\n"
-            f"Regular students (>=75%): {sum(1 for s in students if s['anomaly'] == 'Normal')}\n"
+        file.save(file_path)
+        result = parse_schedule_file(
+            file_path,
+            start_date=request.form.get('startDate') or None,
+            filename=file.filename,
         )
-        return jsonify({'status': 'success', 'students': students, 'analysis': analysis_text})
-    except RuntimeError as exc:
+        if not result["schedule"] and not result["templateSessions"] and not result["roster"]:
+            return jsonify({
+                'status': 'fail',
+                'error': 'Could not find dates, session times or student names in '
+                         'the uploaded sheet. Check that it has columns such as '
+                         'Date, Session, From and To.',
+            })
+        return jsonify(result)
+    except ValueError as exc:
         return jsonify({'status': 'fail', 'error': str(exc)}), 400
     except Exception:
-        log.exception("ai anomaly failed")
-        return jsonify({'status': 'fail', 'error': 'Could not process the image.'}), 500
+        log.exception("schedule parse failed")
+        return jsonify({
+            'status': 'fail',
+            'error': 'Could not read the uploaded schedule file.',
+        }), 400
     finally:
-        _cleanup(file_path, processed_path)
+        _cleanup(file_path)
 
 
 # =================== HEALTH & MASTER SESSION STORAGE ===================
 MASTER_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 KNOWN_API_PATHS = {
-    "upload", "roster", "monthly-summary", "ai-anomaly", "master-sessions",
-    "detect-lines",
+    "upload", "roster", "master-sessions", "detect-lines", "parse-schedule",
 }
 API_ROOTS = KNOWN_API_PATHS | {"health", "uploads"}
 

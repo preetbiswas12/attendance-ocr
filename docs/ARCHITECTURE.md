@@ -1,18 +1,16 @@
 # Architecture
 
-How RegisAi turns a photo into an attendance decision.
+How RegisAi turns a signature-sheet photo into a Master Sheet entry.
 
 - **[1. System overview](#1-system-overview)**
 - **[2. Module map](#2-module-map)**
 - **[3. Request lifecycle](#3-request-lifecycle)**
 - **[4. Image preprocessing](#4-image-preprocessing)**
 - **[5. Signature detection pipeline](#5-signature-detection-pipeline)**
-- **[6. Monthly Summarizer parsing](#6-monthly-summarizer-parsing)**
-- **[7. AttendIQ anomaly rules](#7-attendiq-anomaly-rules)**
-- **[8. Error handling & cleanup](#8-error-handling--cleanup)**
-- **[9. Security posture](#9-security-posture)**
-- **[10. Tuning constants](#10-tuning-constants)**
-- **[11. Known gaps & extension points](#11-known-gaps--extension-points)**
+- **[6. Error handling & cleanup](#6-error-handling--cleanup)**
+- **[7. Security posture](#7-security-posture)**
+- **[8. Tuning constants](#8-tuning-constants)**
+- **[9. Known gaps & extension points](#9-known-gaps--extension-points)**
 
 ---
 
@@ -33,18 +31,17 @@ flowchart TB
 
     subgraph Server["Python — Flask"]
         direction LR
-        E["/detect-lines · /upload · /roster<br/>/monthly-summary · /ai-anomaly<br/>/master-sessions · /health"]
+        E["/detect-lines · /upload · /roster · /parse-schedule<br/>/master-sessions · /health"]
         CV["OpenCV<br/>preprocess · line boxes · ink analysis"]
-        PY["stdlib re / json<br/>row parsing & rules"]
         DB[("Turso / SQLite<br/>master_sessions")]
-        E --> CV --> PY
+        E --> CV
         E --> DB
     end
 
     P -- "image" --> E
     E -- "line boxes" --> W
     W -- "file + lines JSON" --> E
-    PY -- "application/json<br/>(+ base64 overlay JPEG)" --> P
+    CV -- "application/json<br/>(+ base64 overlay JPEG)" --> P
 
     FS[("uploads/&lt;uuid&gt;.&lt;ext&gt;<br/>deleted in finally")]
     E <--> FS
@@ -56,9 +53,13 @@ flowchart TB
 OCR runs in the browser: `POST /detect-lines` returns OpenCV text-line boxes,
 a Web Worker crops and reads them with `Xenova/trocr-small-handwritten`
 (quantized ONNX, WASM), and the resulting `lines` JSON is sent with the image
-to `/upload`, `/roster`, `/monthly-summary` or `/ai-anomaly`. The backend can
-still use EasyOCR as a fallback if it is installed locally and `lines` is
-omitted, but `backend/requirements.txt` no longer installs it or PyTorch.
+to `/upload` or `/roster`. The backend can still use EasyOCR as a fallback if
+it is installed locally and `lines` is omitted, but `backend/requirements.txt`
+no longer installs it or PyTorch.
+
+The dashboard at `/workplace` is the app's main page; `/` and unknown routes
+redirect there. It exposes only the **Master Sheet** tool. `/master-sheet`,
+`/help`, `/know-more` and `/developers` are the remaining routes.
 
 **Key property:** every upload is written under a server-generated UUID name
 and deleted in a `finally` block, so a crash mid-request never leaves files
@@ -70,20 +71,19 @@ behind and never lets a client choose a path.
 
 | File | Responsibility |
 |------|----------------|
-| `backend/app.py` | Everything server-side: app setup, file helpers, preprocessing, `/detect-lines` detector, signature detection, register parsing, anomaly rules, endpoints, production static serving |
+| `backend/app.py` | Everything server-side: app setup, file helpers, preprocessing, `/detect-lines` detector, signature/roster detection, `/parse-schedule` endpoint, Master Sheet session endpoints, production static serving |
+| `backend/schedule_parser.py` | Excel/CSV schedule + roster extraction: tabular, matrix, section-heading and template parsers, optional OpenAI-compatible AI normalisation, validation/fallback |
 | `backend/db.py` | Master Sheet session storage (Turso via `libsql`, or SQLite fallback) |
 | `src/api.js` | API base URL (`REACT_APP_API_URL` in dev, same-origin in production) |
 | `src/ocr.js` | Browser OCR client: `/detect-lines`, canvas crops, Web Worker orchestration and progress |
 | `src/workers/ocrWorker.js` | Transformers.js `image-to-text` pipeline for `Xenova/trocr-small-handwritten` (`dtype: "q8"`, `device: "wasm"`) |
-| `src/App.js` | Route table |
-| `src/pages/MarkAttendancePage.js` | Signature scan UI, manual correction, message generation |
-| `src/pages/MonthlySummarizerPage.js` | Register table, CSV export, debarment notice |
-| `src/pages/AttendIQPage.js` | Anomaly table + summary |
-| `src/pages/MasterSheetPage.js` | Roster upload, per-day uploads, fuzzy matching (missing roster students default absent; unmatched present names are added to the roster), consolidated/single-day export, cloud sync |
-| `src/pages/Workplace.js` | Dashboard cards linking the tools |
+| `src/App.js` | Route table (`/` redirects to `/workplace`; old tool routes redirect to the dashboard) |
+| `src/pages/Workplace.js` | Dashboard with the Master Sheet card and header links |
+| `src/pages/MasterSheetPage.js` | Roster setup, per-day/per-session schedule editor (manual + Excel/CSV import via `/parse-schedule`), per-session uploads, fuzzy matching (missing roster students default absent; unmatched present names are added to the roster), consolidated/single-session export, cloud sync |
+| `src/pages/HelpPage.js`, `KnowMorePage.js`, `DevelopersPage.js` | Help FAQ, feature overview and developer credits |
 
 Only Master Sheet sessions are persisted (Turso/SQLite plus a `localStorage`
-copy); the other workflows keep results in the browser until copied/exported.
+copy).
 
 ---
 
@@ -93,7 +93,7 @@ copy); the other workflows keep results in the browser until copied/exported.
 
 ```mermaid
 sequenceDiagram
-    participant F as MarkAttendancePage + ocr.js
+    participant F as MasterSheetPage + ocr.js
     participant W as TrOCR worker
     participant L as /detect-lines
     participant A as /upload handler
@@ -112,22 +112,23 @@ sequenceDiagram
     D-->>A: {students, overlay}
     A-->>F: 200 {status, students, presentCount, totalCount, overlay}
     Note over A: finally → _cleanup(file, processed)
-    F-->>UI: table + scan preview
+    F->>F: fuzzy-match present names to roster;<br/>missing roster students → absent; extra present names → new students
+    F->>A: PUT /master-sessions/<id> (debounced)
+    F-->>UI: review table + scan preview
 ```
 
-`/upload`, `/roster`, `/monthly-summary` and `/ai-anomaly` only call the
-optional server EasyOCR reader when `lines` is omitted. If neither is
-available they return a `400` explaining that browser OCR lines are required.
+`/upload` and `/roster` only call the optional server EasyOCR reader when
+`lines` is omitted. If neither is available they return a `400` explaining that
+browser OCR lines are required.
 
-The `finally` block runs on **every** path — success, `400`, and the
-`500` produced by the catch-all `except`.
+The `finally` block runs on **every** path — success, `400`, and the `500`
+produced by the catch-all `except`.
 
 ---
 
 ## 4. Image preprocessing
 
-Shared by all image endpoints (`/detect-lines`, `/upload`, `/roster`,
-`/monthly-summary`, `/ai-anomaly`).
+Shared by all image endpoints (`/detect-lines`, `/upload`, `/roster`).
 
 ```mermaid
 flowchart LR
@@ -198,7 +199,7 @@ detector:
 3. Split each band at wide horizontal gaps (word spaces stay together; name
    and signature columns separate). In tables, tall vertical rules are
    detected and each cell becomes its own crop; single-character mark cells
-   (P/A/date columns) are skipped so TrOCR only reads roll, name and total.
+   (P/A/date columns) are skipped so TrOCR only reads names.
 4. Grid-cell boxes are tightened to the ink extent and clipped inside the
    table borders, so border lines never reach TrOCR as stray `I`/`(`/`)`.
 
@@ -238,31 +239,19 @@ flowchart TD
 - **Column alignment** — real names start at nearly the same x. Anything far
   off the median (a centred title, a scribble on the right) is dropped.
 
+`POST /roster` reuses this name extraction without the ink scan, so the same
+roster sheet can seed a Master Sheet session.
+
 ### 5.2 Row geometry
 
 Each name owns a vertical band and a horizontal zone; the band is what makes
 rows independent.
 
-```
-     x=0                                               x=width
-      ┌──────────────────────────────────────────────────────┐
-      │  Student Name            Signature                   │  ← header (filtered out)
-      ├──────────────────────────────────────────────────────┤
-      │                                                      │
-      │  Amit Kumar  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │  ← ink found → PRESENT
-      │  [name bbox]  [zone = name.xmax + 4 … page edge]    │
-      ├ ─ ─ ─ ─ ─ ─ ─ midpoint between the two centres ─ ─ ─ ┤  ← row boundary
-      │                                                      │
-      │  Sara Singh                                          │  → ABSENT
-      │  [name bbox]  [empty zone]                           │
-      └──────────────────────────────────────────────────────┘
-```
-
 | Rule | Why |
 |------|-----|
-| Band = `ymin(name) − 2` … midpoint of the two name **centres** | A tall signature that starts above the next name's top still belongs to its own row — splitting at the next `ymin` credited it to the student above |
-| Zone = `xmax(name) + 4` … page edge (`side=right`) | Only the cell *beside* the name is inspected, so the name's own ink can never count as a signature |
-| `side=left` → `0` … `xmin − 4`; `side=both` → both slices | Layout varies between sheets; `both` **unions** the two slices rather than checking only the first usable one |
+| Band = `ymin(name) - 2` → midpoint of the two name **centres** | A tall signature that starts above the next name's top still belongs to its own row — splitting at the next `ymin` credited it to the student above |
+| Zone = `xmax(name) + 4` → page edge (`side=right`) | Only the cell *beside* the name is inspected, so the name's own ink can never count as a signature |
+| `side=left` → `0` → `xmin - 4`; `side=both` → both slices | Layout varies between sheets; `both` **unions** the two slices rather than checking only the first usable one |
 | No usable zone → treated as absent, zone skipped in the overlay | A name running off the page edge has nowhere to sign |
 
 ### 5.3 Scoring a cell
@@ -280,8 +269,6 @@ Two criteria instead of one because they catch different things:
 - **total ink** catches a faint or very thin stroke that fragments into
   components below the blob size.
 
-Thresholds are documented in [§10](#10-tuning-constants).
-
 ### 5.4 Overlay preview
 
 The response includes a base64 JPEG so the professor can audit the judgement:
@@ -293,80 +280,66 @@ The response includes a base64 JPEG so the professor can audit the judgement:
 Drawn on the *original* colour image (coordinates match because preprocessing
 never resizes), quality 85.
 
----
+### 5.5 Master Sheet matching
 
-## 6. Monthly Summarizer parsing
+Master Sheet does the roster matching client-side in
+`src/pages/MasterSheetPage.js` (`matchPresent`) with a fuzzy name score
+(`MATCH_THRESHOLD = 0.72`) combining full-string and token-level Levenshtein
+similarity:
 
-`/monthly-summary` and `/ai-anomaly` share the same sequential row parser;
-only the post-processing differs.
+1. Every roster student starts as **absent**.
+2. Detected present names are matched to roster names (highest scores first,
+   one-to-one).
+3. Any unmatched present name is added as a new student and marked **present**
+   (deduplicated against existing new names). Extra absent names are ignored.
+4. New students are shown as `(new)` in the review table and are merged into
+   `session.roster` only when **Save Day Attendance** is clicked.
 
-```mermaid
-flowchart TD
-    A["OCR tokens<br/>(browser lines normalized)"] --> B{"line is digits only<br/>after stripping | and . ?"}
-    B -- no --> Z["i += 1 · next line"] --> B
-    B -- yes --> C["roll = line"]
-    C --> D["scan forward collecting<br/>name parts: alphabetic, no '/'<br/>stop at next roll or a ratio"]
-    D --> E{"next line matches<br/>'digits / digits' ?"}
-    E -- no --> F["row dropped<br/>percent unknown"]
-    E -- yes --> G["percent = attended / total × 100"]
-    G --> H{"percent < debarPercent?"}
-    H -- yes --> I["status = Debarred"]
-    H -- no --> J["status = OK"]
-    I --> K["append {roll, name, percent, status}"]
-    J --> K
-    K --> L["i = j + 1"]
-    L --> B
-    F --> L
-```
+### 5.6 Sessions per day and Excel/CSV schedule parsing
 
-Behavioural notes:
+A Master Sheet session stores an optional schedule and per-session attendance:
 
-- Browser OCR tokens are cleaned before parsing: edge brackets/quotes are
-  stripped, explicit ratios like `8|10` become `8/10`, and TrOCR-collapsed
-  fractions such as `610` → `6/10` or `4110` → `4/10` are recovered using
-  their position after a name (so roll `110` is not mistaken for `1/10`).
-- The ratio pattern is **unanchored**, so `12/05/2026` or a page number can
-  match as an attendance ratio — see [known gaps](#11-known-gaps--extension-points).
-- Rows that don't parse are **silently dropped**; the endpoint returns
-  `detected` (how many rows survived) but nothing about how many didn't.
-- `debarPercent` comes from the form (`0–100`, default 75) and is validated
-  before use — a non-numeric value is a `400`, not a `500`.
+- `schedule[date]` is an ordered list of `{ id, name, from, to }`. A date with
+  no entry (or an empty schedule) uses one implicit `Full day` session with id
+  `"day"` so existing single-sheet usage and legacy saved sessions still work.
+- `days[date][sessionId]` holds `{ present, updatedAt }`. Legacy sessions with
+  `days[date] = { present, updatedAt }` are normalised to the `"day"` session on
+  load.
+- The Setup tab can keep one session list for every day or edit each day
+  separately (including copying the first day's sessions to all days). Times
+  are validated (`From` must be before `To`).
+- The Master Sheet computes one column per `(date, session)` slot; the
+  denominator for percentages is the number of **marked slots**, not the raw
+  number of days.
 
----
+`POST /parse-schedule` (`backend/schedule_parser.py`) converts an uploaded
+workbook/CSV into `schedule`, `templateSessions`, `roster`, optional `title`,
+`startDate`/`endDate` and warnings:
 
-## 7. AttendIQ anomaly rules
+1. **Extract** every sheet into a clean string grid (`.xlsx`/`.xlsm` via
+   `openpyxl`, `.xls` via `xlrd`, CSV/TSV decoded as text).
+2. **Rule parsers** run on each sheet: header-based tables (`Date`, `Day`,
+   `Session`, `From`, `To`, `Time`/`Timing`), wide matrices with timed column
+   headers, day section headings, and a headerless date + time-range heuristic.
+   `Day N`/numeric day columns resolve against the optional `startDate`; a sheet
+   with sessions but no dates becomes `templateSessions`. Roster-like sheets
+   yield names.
+3. **Optional AI normalisation** runs only when an API key is present
+   (`AI_API_KEY` / `OPENAI_API_KEY` / `KILO_API_KEY`, optional base URL/model).
+   The sheet text is sent through an OpenAI-compatible chat-completions call;
+   the JSON payload is validated and merged with the rule output, and any
+   failure keeps the deterministic result (`source: "rules"`).
+4. **Validation** drops malformed rows, deduplicates sessions and roster names,
+   normalises times to `HH:MM` and reports non-fatal warnings.
 
-Deterministic thresholds on the parsed percentage — no model is involved
-despite the name.
-
-```mermaid
-flowchart TD
-    X["percent"] --> C1{"≤ 60?"}
-    C1 -- yes --> M["Medical Case<br/>an 'M' mark → 'frequent medical leaves'<br/>otherwise → 'possibly medical reasons'"]
-    C1 -- no --> C2{"< 70?"}
-    C2 -- yes --> PT["Participation Case<br/>'E' mark → 'participation in events'<br/>otherwise → 'possibly events'"]
-    C2 -- no --> C3{"< 75?"}
-    C3 -- yes --> LA["Low Attendance<br/>'no special reason detected'"]
-    C3 -- no --> N["Normal<br/>'attendance is regular'"]
-```
-
-| Range | Classification | Notes |
-|-------|----------------|-------|
-| ≤ 60 % | Medical Case | `marks_list` is scanned for `M`; both branches return the same classification, only the reason differs |
-| 60–70 % | Participation Case | scanned for `E` |
-| 70–75 % | Low Attendance | — |
-| ≥ 75 % | Normal | matches the usual 75 % debarment bar |
-
-The **Need (%)** column in the UI is computed client-side as `75 − percent`,
-and the summary counts are produced server-side in `analysis_text`.
-
-> The 75 % bar appears in three places: `debarPercent` default, the AttendIQ
-> `Need` column, and these thresholds. Consolidating them into one config
-> object is listed in the [roadmap](../README.md#-roadmap).
+The frontend merges the response into the Setup form: dated schedules set the
+start date and day count (up to 60 days), template sessions switch the editor
+to the shared-sessions mode, and parsed roster names replace the roster only
+after confirmation (or when it is empty).
 
 ---
 
-## 8. Error handling & cleanup
+## 6. Error handling & cleanup
 
 ```mermaid
 stateDiagram-v2
@@ -399,7 +372,7 @@ stateDiagram-v2
 
 ---
 
-## 9. Security posture
+## 7. Security posture
 
 | Measure | Detail |
 |---------|--------|
@@ -409,13 +382,13 @@ stateDiagram-v2
 | Debugger | `debug=True` only when `FLASK_DEBUG=1` — off by default |
 | CORS | `origins: "*"` — fine for local use, **must** be restricted before any public deployment |
 | Authentication | **none** — the API is local-first and trusts the network it runs on |
-| Temp data | uploads are deleted immediately after processing; nothing is persisted |
+| Temp data | uploads are deleted immediately after processing; only the Master Sheet session JSON is persisted |
 
-See [roadmap](../README.md#-roadmap) for the auth/CORS items.
+See [roadmap](../README.md#roadmap) for the auth/CORS items.
 
 ---
 
-## 10. Tuning constants
+## 8. Tuning constants
 
 All at the top of `backend/app.py`.
 
@@ -427,10 +400,11 @@ All at the top of `backend/app.py`.
 | `NAME_STOPWORDS` | header words | more header variants rejected | headers may become phantom students |
 | column-alignment tolerance | `15 %` of width | more stray lines survive as rows | tight/centred columns get pruned |
 | `MAX_CONTENT_LENGTH` | `16 MB` | bigger photos accepted | large phone photos rejected |
-| OCR `detail` (EasyOCR fallback only) | `1` for `/upload`, `0` elsewhere | — | `detail=1` also yields confidences, which is what `MIN_NAME_CONF` consumes |
+| OCR `detail` (EasyOCR fallback only) | `1` for `/upload`, `0` for `/roster` | — | `detail=1` also yields confidences, which is what `MIN_NAME_CONF` consumes |
 | TrOCR model (`src/workers/ocrWorker.js`) | `Xenova/trocr-small-handwritten`, `q8`, `wasm` | `max_new_tokens=48`, `num_beams=1` | ~64 MB cached browser download |
 | Line detector kernel (`detect_text_lines`) | ≈ shorter side / 22 | catches longer rules but may eat long strokes | shorter rules may glue rows |
-| Grid-cell mark filter | ink span < 0.8 × band height | risks dropping short rolls/totals | extra TrOCR calls on single P/A marks |
+| Grid-cell mark filter | ink span < 0.8 × band height | risks dropping short names | extra TrOCR calls on single marks |
+| Master Sheet `MATCH_THRESHOLD` (`src/pages/MasterSheetPage.js`) | `0.72` | stricter matching (more new students added) | looser matching (more false roster matches) |
 
 **If people are wrongly marked absent:** lower `MIN_MARK_BLOB` to `2`, or widen
 the zone (`side=both`).
@@ -440,16 +414,15 @@ and make sure the sheet has no ruled lines in the signature column.
 
 ---
 
-## 11. Known gaps & extension points
+## 9. Known gaps & extension points
 
 | Gap | Where it bites | Extension |
 |-----|----------------|-----------|
 | Ruled lines / table borders in the signature column | the ink check still counts the rule → everyone present | subtract detected rules from the ink mask too |
 | OCR accuracy on real handwriting is unverified | tests stub both OCR paths; TrOCR reads one cropped line and may hallucinate on signature scribbles | run in a real browser, add a fixture set of photographed sheets, keep manual corrections |
 | Browser OCR needs CDN/model network on first use | offline/intranet deployments fail until cached | self-host the ONNX model and WASM runtime under `public/` |
-| Rows dropped without notice (monthly/AttendIQ) | a partial table looks complete | return `skipped` and render it in the UI |
-| Unanchored `attended/total` regex | dates and page numbers match | anchor the pattern and require `total` to be plausible |
-| Thresholds duplicated in 3 places | changing the bar means editing 3 files | one `THRESHOLDS` config returned to the client |
-| Only Master Sheet sessions persist | other workflows lose results on refresh | persist parsed results too; then signature verification becomes possible |
-| Single parser duplicated across two endpoints | the two already drift (`attendance_mark_pattern` differs) | extract `parse_register()` |
+| Fuzzy matching can add an OCR misread as a new student | present extras are added on save | review `(new)` rows before saving, or tune `MATCH_THRESHOLD` |
+| Only Master Sheet sessions persist | users on another device need the same browser to read local-only sessions if cloud fails | add auth/session lookup and restore from `/master-sessions/<id>` |
+| Excel/CSV schedule parser is heuristic | unusual merged cells or free-form timetables may need manual editing after import | review the Setup tab, or configure an OpenAI-compatible AI key for a second normalisation pass |
+| AI schedule parsing depends on an external provider | without a key only the rule parser runs; with a key, workbook text leaves the server to that provider | keep keys optional, redact/limit sheet text, always validate the response |
 | No auth, open CORS | unsafe beyond localhost | API key / session auth + an origin allow-list |

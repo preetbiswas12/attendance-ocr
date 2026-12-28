@@ -3,8 +3,8 @@
 Run:  python backend/tests/test_detect_lines_endpoint.py
 
 Covers the text-line detector contract, OCR-line parsing with TrOCR-style
-artifacts (stray brackets, dropped slashes) and the clear error when neither
-lines nor a server OCR fallback is available.
+artifacts (stray brackets) and the clear error when neither lines nor a server
+OCR fallback is available.
 """
 import importlib.util
 import io
@@ -121,69 +121,27 @@ assert body["status"] == "success", body
 assert body["names"] == ["Amit Kumar", "Sara Singh", "Rahul Verma"], body
 print("4. /roster with lines      -> headers filtered, names cleaned")
 
-# 5. /monthly-summary normalizes TrOCR artifacts (brackets, dropped slashes)
-register_lines = [
-    {"text": "Demo Register", "box": [200, 10, 500, 50]},
-    {"text": "Roll", "box": [30, 90, 140, 140]},
-    {"text": "Name", "box": [160, 90, 400, 140]},
-    {"text": "Total", "box": [850, 90, 970, 140]},
-    {"text": "( 101", "box": [30, 160, 140, 210]},
-    {"text": "Amit Kumar", "box": [160, 160, 400, 210]},
-    {"text": "610", "box": [850, 160, 970, 210]},
-    {"text": "102", "box": [30, 230, 140, 280]},
-    {"text": "Sara Singh", "box": [160, 230, 400, 280]},
-    {"text": "9/10", "box": [850, 230, 970, 280]},
-    {"text": "108", "box": [30, 300, 140, 350]},
-    {"text": "Kiran Gupta", "box": [160, 300, 400, 350]},
-    {"text": "4110", "box": [850, 300, 970, 350]},
-    {"text": "L 110", "box": [30, 370, 140, 420]},
-    {"text": "Ananya Rai", "box": [160, 370, 400, 420]},
-    {"text": "8/10", "box": [850, 370, 970, 420]},
-]
-res = post("/monthly-summary", png, lines_payload(register_lines))
-assert res.status_code == 200, res.status_code
-body = res.get_json()
-assert body["status"] == "success", body
-assert [(r["roll"], r["name"], r["percent"], r["status"]) for r in body["results"]] == [
-    ("101", "Amit Kumar", 60.0, "Debarred"),
-    ("102", "Sara Singh", 90.0, "OK"),
-    ("108", "Kiran Gupta", 40.0, "Debarred"),
-    ("110", "Ananya Rai", 80.0, "OK"),
-], body
-print("5. /monthly-summary lines  -> 4 rows, artifacts normalized")
-
-# 6. /ai-anomaly uses the same normalized rows
-res = post("/ai-anomaly", png, lines_payload(register_lines))
-assert res.status_code == 200, res.status_code
-body = res.get_json()
-assert body["status"] == "success" and len(body["students"]) == 4, body
-by_roll = {s["roll"]: s for s in body["students"]}
-assert by_roll["101"]["anomaly"] == "Medical Case", body
-assert by_roll["102"]["anomaly"] == "Normal", body
-assert by_roll["110"]["anomaly"] == "Normal", body
-print("6. /ai-anomaly lines       -> rows parsed + classified")
-
-# 7. malformed lines field -> 400 on every lines-aware endpoint
-for path in ("/upload", "/roster", "/monthly-summary", "/ai-anomaly"):
+# 5. malformed lines field -> 400 on every lines-aware endpoint
+for path in ("/upload", "/roster"):
     res = post(path, png, {"lines": "{not json"})
     assert res.status_code == 400, (path, res.status_code)
     assert res.get_json()["status"] == "fail", path
-    res = post(path, png, {"lines": json.dumps([{"text": "x", "box": [1]}] )})
+    res = post(path, png, {"lines": json.dumps([{"text": "x", "box": [1]}])})
     assert res.status_code == 400, (path, res.status_code)
-print("7. malformed lines         -> 400 on all endpoints")
+print("5. malformed lines         -> 400 on all endpoints")
 
-# 8. without lines and without server OCR -> clear 400 (not a 500)
+# 6. without lines and without server OCR -> clear 400 (not a 500)
 app.easyocr = None
 app._reader = None
 res = post("/upload", png)
 assert res.status_code == 400, res.status_code
 body = res.get_json()
 assert body["status"] == "fail" and "browser OCR" in body["error"], body
-print("8. no lines + no EasyOCR   -> clear error")
+print("6. no lines + no EasyOCR   -> clear error")
 
-# 9. uploads/ clean
+# 7. uploads/ clean
 leftovers = os.listdir(app.UPLOAD_DIR) if os.path.isdir(app.UPLOAD_DIR) else []
 assert not leftovers, f"temp files leaked: {leftovers}"
-print("9. uploads/ clean          -> after all requests")
+print("7. uploads/ clean          -> after all requests")
 
 print("\nALL DETECT-LINES / OCR LINES CHECKS PASSED")

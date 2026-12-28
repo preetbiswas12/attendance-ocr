@@ -1,14 +1,15 @@
-# RegisAi — Automated Attendance Tracking
+# RegisAi — Master Attendance Sheet
 
-> Photograph a signature sheet or an attendance register → get back a
-> present/absent list, a monthly debarment report, or an anomaly analysis.
+> Upload a roster once, split each day into timed sessions (manually or from an
+> Excel/CSV schedule), mark each session from its signature sheet, and export one
+> consolidated Master Sheet for any date range or single day.
 
-Manual attendance is slow and error-prone. RegisAi reads the sheet for you:
-a lightweight **OpenCV** detector finds text lines, **TrOCR Small Handwritten**
-runs in the browser (Transformers.js / ONNX WASM Web Worker) to read the
-handwriting, and **OpenCV** on the server checks whether anything was written
-in the cell beside each name. The UI lets you correct anything it got wrong
-before you submit.
+Manual attendance is slow and error-prone. RegisAi reads the signature sheet for
+you: a lightweight **OpenCV** detector finds text lines, **TrOCR Small
+Handwritten** runs in the browser (Transformers.js / ONNX WASM Web Worker) to
+read the handwriting, and **OpenCV** on the server checks whether anything was
+written beside each name. The UI lets you correct anything it got wrong before
+saving a day.
 
 <table>
   <tr>
@@ -16,69 +17,84 @@ before you submit.
       <img src="./3%20Signature%20Sheet.png" width="380" alt="Demo signature sheet">
       <br><sub><b>Input:</b> a signature sheet — a name column with a mark beside it (a signature, a tick, even a dot).</sub>
     </td>
-    <td width="50%">
-      <img src="./2%203%20Attendance.png" width="380" alt="Demo register">
-      <br><sub><b>Input:</b> a register — roll, name, daily marks and an <code>attended/total</code> column.</sub>
-    </td>
   </tr>
 </table>
 
 ---
 
-## ✨ Features
+## Features
 
-| # | Tool | Route | Backend endpoint | What you get |
-|---|------|-------|------------------|--------------|
-| 1 | **Mark Attendance** | `/mark-attendance` | `POST /upload` | Present/Absent per name, live counts, annotated scan preview, one-click corrections, paste-ready attendance message |
-| 2 | **Monthly Summarizer** | `/monthly-summary` | `POST /monthly-summary` | Attendance % per student, **Debarred** flag below a configurable threshold, CSV export, debarment notice |
-| 3 | **AttendIQ** | `/attendiq` | `POST /ai-anomaly` | Per-student classification (Medical / Participation / Low / Normal), "how much % you need" column, summary counts |
-| 4 | **Master Sheet** | `/master-sheet` | `POST /roster` + `POST /upload` | Upload a roster once, set a date range (e.g. a 5-day seminar), mark each day from that day's signature sheet (fuzzy-matched to the roster; missing roster members default to absent, extra present names are added to the roster), then view/export a consolidated master sheet or any single day |
+| Tool | Route | Backend endpoints | What you get |
+|------|-------|-------------------|--------------|
+| **Master Sheet** | `/master-sheet` | `POST /parse-schedule` + `POST /roster` + `POST /upload` | Upload a roster once, set a date range (e.g. a 5-day seminar), optionally add multiple timed sessions per day manually or by importing an Excel/CSV schedule (AI-assisted when configured), mark each session from its signature sheet, then view/export a consolidated master sheet or any single day/session |
 
-Plus a dashboard (`/Workplace`), welcome/help/know-more pages and a developers page.
+Scheduling and Excel import:
+
+- A day can have **any number of sessions**, each with a name and From/To time.
+  The same sessions can apply to every day in the range, or each day can be
+  edited separately.
+- **Import schedule from Excel / CSV** sends the file to `POST /parse-schedule`.
+  It understands `Date / Session / From / To` tables, `Day / Session / Timing`
+  rows, timed session matrices, day-by-day headings and template sheets, and
+  also pulls student names from roster sheets in the same workbook.
+- When an OpenAI-compatible API key is configured (`AI_API_KEY` /
+  `OPENAI_API_KEY` / `KILO_API_KEY`), the workbook text is sent to that model for
+  normalisation; any AI failure falls back to the built-in rule parser. Without
+  a key the rule parser runs entirely offline.
+- Times and sessions stay editable in the Setup tab after import; dates with
+  no configured sessions fall back to one whole-day attendance sheet.
+
+How matching works:
+
+- Detected **present** names are fuzzy-matched to the roster.
+- Roster students who do **not** appear on that day's sheet default to **Absent**.
+- A present name that is not on the roster (for example, a student added by hand
+  at the end of the sheet) is shown as **(new)**, marked Present, and added to
+  the roster when the day is saved.
+- Every row can be toggled Present/Absent before saving.
+
+The dashboard lives at **`/workplace`** and is the app's main page; `/` redirects
+there. It has only the Master Sheet card. Help, "Why RegisAi?" and Developers
+pages are linked from the dashboard header.
 
 **Detection rules**
 
-- ✅ Any ink beside a name counts as **present** — signature, initials, tick, or a single dot.
-- ❌ An empty cell counts as **absent**.
-- 👤 Column headers ("Student Name", "Roll No") are never turned into phantom students.
-- ✏️ Every row can be clicked to flip Present/Absent before you generate the message.
+- Any ink beside a name counts as **present** — signature, initials, tick, or a single dot.
+- An empty cell counts as **absent**.
+- Column headers ("Student Name", "Roll No") are never turned into phantom students.
+- Every row can be clicked to flip Present/Absent before saving.
 
 ---
 
-## 🏗️ Architecture
+## Architecture
 
 ```mermaid
 flowchart TB
     subgraph FE["Frontend — React 19 + CRA · localhost:3000"]
         direction TB
-        W["Welcome · Help · Know More · Developers"]
-        D["Dashboard /Workplace"]
-        M["Mark Attendance"]
-        S["Monthly Summarizer"]
-        Q["AttendIQ"]
+        D["Dashboard /workplace"]
+        M["Master Sheet /master-sheet"]
         OCR["Browser OCR worker<br/>TrOCR Small Handwritten · q8 WASM"]
-        W --> D
-        D --> M & S & Q
-        M & S & Q --> OCR
+        D --> M --> OCR
     end
 
     subgraph BE["Backend — Flask · localhost:5000"]
         direction TB
-        API["/detect-lines · /upload · /roster<br/>/monthly-summary · /ai-anomaly"]
+        API["/detect-lines · /upload · /roster<br/>/parse-schedule · /master-sessions · /health"]
         PRE["preprocess_image()<br/>grayscale → Gaussian blur → adaptive threshold"]
         DET["detect_text_lines()<br/>text-line boxes"]
-        LOGIC["signature detector<br/>register parser → % / anomaly"]
+        LOGIC["signature detector<br/>name filtering + ink scan"]
+        DB[("Turso / SQLite<br/>master_sessions")]
         API --> PRE
         PRE --> DET
         PRE --> LOGIC
+        API --> DB
     end
 
     M -- "image" --> API
-    S -- "image" --> API
-    Q -- "image" --> API
     DET -- "line boxes" --> OCR
     OCR -- "file + lines JSON" --> API
-    LOGIC -- "JSON (+ overlay JPEG for /upload)" --> FE
+    LOGIC -- "JSON (+ overlay JPEG)" --> FE
 
     style FE fill:#eef2ff,stroke:#4a4ae6
     style BE fill:#f0fdf4,stroke:#16a34a
@@ -87,7 +103,7 @@ flowchart TB
 The full pipeline, geometry rules and design decisions live in
 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
-### End-to-end flow (Mark Attendance)
+### End-to-end flow (Master Sheet day upload)
 
 ```mermaid
 sequenceDiagram
@@ -96,7 +112,7 @@ sequenceDiagram
     participant API as Flask API
     participant CV as OpenCV
 
-    P->>UI: fill class / section / date, choose sheet photo
+    P->>UI: pick date and session, choose signature sheet photo
     UI->>API: POST /detect-lines (file)
     API->>CV: preprocess → detect text-line boxes
     CV-->>UI: boxes [{x1, y1, x2, y2}]
@@ -104,14 +120,14 @@ sequenceDiagram
     UI->>API: POST /upload (multipart: file, side, lines JSON)
     API->>CV: preprocess → match OCR names → scan cells → count ink
     CV-->>UI: students[] + presentCount + annotated overlay
-    UI-->>P: Present/Absent table and scan preview
-    P->>UI: click to correct any row
-    P->>UI: Generate attendance message / Copy / open GEHU ERP
+    UI->>UI: fuzzy-match present names, default missing roster members to absent
+    UI-->>P: review table (existing + new names) and scan preview
+    P->>UI: correct any row, click Save Day Attendance
 ```
 
 ---
 
-## 🏁 Quick start
+## Quick start
 
 **Prerequisites:** Python 3.10+, Node 18+
 
@@ -138,11 +154,13 @@ npm start
 | `TURSO_DATABASE_URL` | *(unset)* | Turso database URL (`libsql://…`). When set, Master Sheet sessions are stored in Turso; otherwise a local `regisai.db` SQLite file is used |
 | `TURSO_AUTH_TOKEN` | *(unset)* | Turso database token |
 | `DATABASE_PATH` | `regisai.db` | SQLite fallback path (used only when `TURSO_DATABASE_URL` is unset) |
-| `FLASK_DEBUG` | `0` | Set to `1` to enable the Werkzeug debugger (never in production) |
+| `AI_API_KEY` (or `OPENAI_API_KEY` / `KILO_API_KEY`) | *(unset)* | Optional OpenAI-compatible key for AI-assisted schedule parsing; without it `/parse-schedule` uses the built-in rule parser |
+| `AI_BASE_URL` (or `OPENAI_BASE_URL`) | `https://api.openai.com/v1` | Chat-completions base URL for the AI schedule parser |
+| `AI_MODEL` (or `OPENAI_MODEL`) | `gpt-4o-mini` | Model name for the AI schedule parser |
 
 ---
 
-## 🚀 Deploy on Render (frontend + backend in one service + Turso)
+## Deploy on Render (frontend + backend in one service + Turso)
 
 The production build is served by Flask itself, so **one Render Web Service**
 hosts both the React frontend and the Python API on the same origin.
@@ -203,20 +221,21 @@ Notes:
 
 ---
 
-## 📁 Project structure
+## Project structure
 
 ```
 ai-att-ocr/
 ├── backend/
-│   ├── app.py                  # Flask API, preprocessing, line detector, signature check, parsing, static serving
+│   ├── app.py                  # Flask API, preprocessing, line detector, signature check, static serving
+│   ├── schedule_parser.py      # Excel/CSV schedule + roster parser (rules + optional OpenAI-compatible AI)
 │   ├── db.py                   # Master Sheet session storage (Turso / SQLite fallback)
 │   ├── requirements.txt
 │   └── tests/
 │       ├── test_signature_detection.py   # geometry + filename-safety checks
 │       ├── test_upload_endpoint.py       # HTTP contract + error paths
-│       ├── test_register_endpoints.py    # monthly summary + AttendIQ parsing
 │       ├── test_roster_endpoint.py       # roster name extraction
 │       ├── test_detect_lines_endpoint.py # /detect-lines + lines payloads
+│       ├── test_parse_schedule_endpoint.py  # /parse-schedule Excel/CSV/matrix/template/errors
 │       ├── test_master_sessions_endpoint.py  # /master-sessions CRUD + /health
 │       └── make_demo_sheet.py            # regenerates the demo sheet
 ├── render.yaml                 # Render Blueprint (one service + Turso env vars)
@@ -224,19 +243,15 @@ ai-att-ocr/
 ├── docs/
 │   ├── ARCHITECTURE.md         # pipeline diagrams, geometry, tuning, limitations
 │   ├── API.md                  # endpoint reference with curl examples
-│   └── USER-GUIDE.md           # workflows, photo guidelines, troubleshooting
+│   └── USER-GUIDE.md           # Master Sheet workflow, photo guidelines, troubleshooting
 ├── public/                     # CRA assets, promo & developer pictures
 ├── src/
-│   ├── App.js                  # route table
+│   ├── App.js                  # route table (/ -> /workplace)
 │   ├── api.js                  # API base URL (same-origin in production)
 │   ├── ocr.js                  # detect lines → crop → TrOCR progress
 │   ├── workers/ocrWorker.js    # Transformers.js TrOCR Small Handwritten (q8 WASM)
 │   ├── App.css
-│   └── pages/                  # Welcome, Help, KnowMore, Workplace,
-│                               # MarkAttendance, MonthlySummarizer, AttendIQ,
-│                               # MasterSheet, Developers
-├── 1 Attendance.png            # sample input — marks list
-├── 2 3 Attendance.png          # sample input — register
+│   └── pages/                  # Workplace dashboard, MasterSheet, Help, KnowMore, Developers
 ├── 3 Signature Sheet.png       # sample input — signature sheet (generated)
 ├── package.json
 └── README.md
@@ -244,9 +259,9 @@ ai-att-ocr/
 
 ---
 
-## 🧪 Testing
+## Testing
 
-The test suite **stubs the OCR engine**, so it runs in seconds with no
+The backend test suite **stubs the OCR engine**, so it runs in seconds with no
 PyTorch install and no model download:
 
 ```bash
@@ -254,64 +269,65 @@ pip install flask opencv-python-headless numpy Pillow   # test-only dependencies
 
 python backend/tests/test_signature_detection.py   # detection geometry
 python backend/tests/test_upload_endpoint.py       # HTTP contract, errors, cleanup
-python backend/tests/test_register_endpoints.py    # monthly summary + AttendIQ parsing
 python backend/tests/test_roster_endpoint.py       # roster name extraction
 python backend/tests/test_detect_lines_endpoint.py # /detect-lines + lines payloads
+python backend/tests/test_parse_schedule_endpoint.py  # Excel/CSV schedule + roster parsing
 python backend/tests/test_master_sessions_endpoint.py  # /master-sessions CRUD + /health
 python backend/tests/make_demo_sheet.py            # regenerate + verify the demo sheet
 npm test -- --watchAll=false                       # frontend tests
+CI=true npm run build                              # production build
 ```
 
 | Test file | Covers |
 |-----------|--------|
 | `test_signature_detection.py` | dot/tick/empty cells, row-splitting, `right`/`left`/`both` sides, header filtering, `.jpeg` path handling, path-traversal protection |
 | `test_upload_endpoint.py` | success shape, missing file → 400, corrupt file → 400, bad `side` → default, no names → `fail`, 17 MB → 413, temp files cleaned up |
-| `test_register_endpoints.py` | register parsing, debar threshold, anomaly classification bands, malformed-row recovery, error paths, cleanup |
 | `test_roster_endpoint.py` | roster name extraction, header filtering, empty/corrupt/missing uploads, cleanup |
-| `test_detect_lines_endpoint.py` | `/detect-lines` response/errors, browser `lines` payloads for `/upload`/`/roster`/register endpoints, OCR artifact normalization, clear error without server OCR |
+| `test_detect_lines_endpoint.py` | `/detect-lines` response/errors, browser `lines` payloads for `/upload` and `/roster`, clear error without server OCR |
+| `test_parse_schedule_endpoint.py` | `/parse-schedule` multi-day/multi-session xlsx, CSV time ranges, wide matrices, template + roster sheets, section headings, invalid/empty files, upload cleanup |
 | `test_master_sessions_endpoint.py` | `/health`, create/load/update/delete Master Sheet session (SQLite fallback), invalid id/payload → 400, missing → 404 |
 | `make_demo_sheet.py` | builds `3 Signature Sheet.png` and asserts all 8 rows are classified correctly |
+| `src/App.test.js` | `/` opens `/workplace` with only Master Sheet; old tool routes redirect |
+| `src/pages/MasterSheetPage.test.js` | session creation, manual multi-session/per-day setup and time validation, per-session attendance, AI/Excel schedule import merge, fuzzy matching, default-absent behavior, adding new present names |
 
-> ⚠️ These stub the OCR layer — real handwriting recognition still needs a
+> ℹ️ These stub the OCR layer — real handwriting recognition still needs a
 > live run in a browser (which downloads and runs TrOCR). Check the **Scan
 > Preview** boxes and the editable rows when you try a real photo.
 
 ---
 
-## 📖 Documentation
+## Documentation
 
 | Document | Read it when |
 |----------|--------------|
-| **[docs/USER-GUIDE.md](docs/USER-GUIDE.md)** | You want to *use* the app — step-by-step workflows, what a good photo looks like, troubleshooting |
+| **[docs/USER-GUIDE.md](docs/USER-GUIDE.md)** | You want to *use* the app — Master Sheet steps, what a good photo looks like, troubleshooting |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | You want to *understand or change* the code — pipeline diagrams, geometry rules, tuning constants, limitations |
 | **[docs/API.md](docs/API.md)** | You're integrating — request/response shapes, curl examples, error codes |
 
 ---
 
-## ⚠️ Limitations
+## Limitations
 
-- **OCR accuracy on real handwriting is unverified** — the automated tests stub OCR, and TrOCR Small Handwritten reads one cropped line at a time. Always glance at the Scan Preview and correct rows before submitting.
+- **OCR accuracy on real handwriting is unverified** — the automated tests stub OCR, and TrOCR Small Handwritten reads one cropped line at a time. Always glance at the Scan Preview and correct rows before saving.
 - **Browser OCR needs a network connection on first use** — the quantized TrOCR model (~64 MB) downloads from Hugging Face and the ONNX WASM runtime from jsDelivr, then is cached by the browser. Large sheets with many lines can take a while on slower devices.
 - **No ruled lines through the signature column** — a horizontal rule crossing the cell reads as ink and marks everyone present.
 - **Names must be horizontal, left-aligned and in one column.**
-- **Persistence** — other workflows keep results only in the browser until copied/exported. The Master Sheet session (roster, dates, marked days) is saved in `localStorage` and mirrored to the backend (`TURSO_DATABASE_URL` on Render, `regisai.db` locally); if the backend is unreachable it stays on the current device and shows "Saved on this device".
-- **Monthly Summarizer / AttendIQ silently skip** rows whose `roll → name → attended/total` pattern doesn't parse cleanly.
+- **Persistence** — the Master Sheet session (roster, dates, session schedule, marked sessions) is saved in `localStorage` and mirrored to the backend (`TURSO_DATABASE_URL` on Render, `regisai.db` locally); if the backend is unreachable it stays on the current device and shows "Saved on this device".
+- **Schedule parsing** — the built-in Excel/CSV parser covers common layouts but is heuristic; always review imported dates, session times and roster names before saving. AI-assisted parsing needs an OpenAI-compatible key and may still need manual corrections.
 - **Single-user, local-first** — no auth; CORS is open. Don't expose the API to the internet as-is.
 
 ---
 
-## 🗺️ Roadmap
+## Roadmap
 
 - [ ] Confidence-based flagging of unclear rows (`detail=1` scores are already collected)
-- [ ] Return a `skipped` count so partial parses are visible in the UI
-- [ ] Persist results (SQLite/Postgres) and a class roster
 - [ ] Signature *verification* against an enrolled signature bank
-- [ ] Straight-line suppression so ruled registers work
+- [ ] Straight-line suppression so ruled sheets work
 - [ ] Dockerfile + production WSGI server (gunicorn)
 
 ---
 
-## 📄 License
+## License
 
 Free to use and modify for academic and internal use. Contributions welcome —
 open an issue or a PR.

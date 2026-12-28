@@ -1,29 +1,23 @@
 import React from "react";
-import { BrowserRouter as Router, Routes, Route } from "react-router-dom";
-import WelcomePage from "./pages/WelcomePage";
+import { BrowserRouter as Router, Routes, Route, Navigate } from "react-router-dom";
 import HelpPage from "./pages/HelpPage";
 import KnowMorePage from "./pages/KnowMorePage";
-import AttendanceDashboardPage from './pages/Workplace.js';
-import MarkAttendancePage from './pages/MarkAttendancePage.js';
+import AttendanceDashboardPage from "./pages/Workplace.js";
 import DevelopersPage from "./pages/DevelopersPage";
-import MonthlySummarizerPage from './pages/MonthlySummarizerPage';
-import AiAnomalyPage from './pages/AttendIQPage.js';
-import MasterSheetPage from './pages/MasterSheetPage.js';
+import MasterSheetPage from "./pages/MasterSheetPage.js";
 import "./App.css";
 
 function App() {
   return (
     <Router>
       <Routes>
-        <Route path="/" element={<WelcomePage />} />
+        <Route path="/" element={<Navigate to="/workplace" replace />} />
+        <Route path="/workplace" caseSensitive element={<AttendanceDashboardPage />} />
+        <Route path="/master-sheet" element={<MasterSheetPage />} />
         <Route path="/help" element={<HelpPage />} />
         <Route path="/know-more" element={<KnowMorePage />} />
-        <Route path="/Workplace" element={<AttendanceDashboardPage />} />       
-        <Route path="/mark-attendance" element={<MarkAttendancePage />} />
-        <Route path="/monthly-summary" element={<MonthlySummarizerPage />} />
-        <Route path="/attendiq" element={<AiAnomalyPage />} />
-        <Route path="/master-sheet" element={<MasterSheetPage />} />
         <Route path="/developers" element={<DevelopersPage />} />
+        <Route path="*" element={<Navigate to="/workplace" replace />} />
       </Routes>
     </Router>
   );

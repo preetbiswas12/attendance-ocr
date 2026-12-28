@@ -38,7 +38,8 @@ if (!hasReactScripts()) {
 }
 
 function hasPythonRequirements() {
-  const check = "import flask, flask_cors, cv2, numpy, PIL, gunicorn, libsql";
+  const check =
+    "import flask, flask_cors, cv2, numpy, PIL, gunicorn, libsql, openpyxl, xlrd";
   for (const cmd of ["python3", "python"]) {
     const result = spawnSync(cmd, ["-c", check], {
       cwd: root,

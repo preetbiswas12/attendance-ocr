@@ -6,7 +6,7 @@ function DevelopersPage() {
     { 
       name: "Vikas Kumar Jha", 
       img: "/dev_pic/Vikas.jpg", 
-      role: "Frontend & AttendIQ Module Developer",
+      role: "Frontend Developer",
       mail: "vikaskumarjha763@gmail.com"
     },
     { 

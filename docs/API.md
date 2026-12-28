@@ -6,14 +6,14 @@ Base URL: `http://localhost:5000` (override in the frontend with
 | | |
 |---|---|
 | **Method** | OCR endpoints use `POST` only — anything else returns `405`; `/health` is `GET`, `/master-sessions/<id>` is `GET` / `PUT` / `DELETE` |
-| **Content type** | `multipart/form-data` for image endpoints, JSON for session storage |
+| **Content type** | `multipart/form-data` for image and schedule-upload endpoints, JSON for session storage |
 | **Max body size** | 16 MB (`MAX_CONTENT_LENGTH`) → `413` beyond that |
 | **CORS** | enabled for all origins (`*`) |
 | **Auth** | none — local-first, do not expose publicly |
 | **Side effects** | the uploaded file is written to `uploads/<uuid>` and deleted before the response returns |
 
-Most image endpoints accept an optional `lines` form field holding the OCR
-result from the browser TrOCR worker (see [`POST /detect-lines`](#post-detect-lines--text-line-detector) below):
+Image endpoints accept an optional `lines` form field holding the OCR result
+from the browser TrOCR worker (see [`POST /detect-lines`](#post-detect-lines--text-line-detector) below):
 
 ```json
 [{"text": "Amit Kumar", "box": [60, 262, 300, 345], "conf": 0.9}]
@@ -46,7 +46,7 @@ very slow).
 
 | Form field | Type | Notes |
 |------------|------|-------|
-| `file` | file | **required**; sheet or register image |
+| `file` | file | **required**; signature or roster sheet image |
 
 ### Success — `200`
 
@@ -93,7 +93,8 @@ curl -X POST http://localhost:5000/detect-lines \
 
 ## `POST /upload` — signature attendance
 
-Reads the name column, then checks the cell beside each name for ink.
+Reads the name column, then checks the cell beside each name for ink. Used by
+the Master Sheet page for each day's signature-sheet upload.
 
 ### Request
 
@@ -217,120 +218,99 @@ curl -X POST http://localhost:5000/roster \
 
 ---
 
-## `POST /monthly-summary` — register report
+## `POST /parse-schedule` — Excel / CSV schedule + roster parser
 
-Parses `roll → name → attended/total` rows and flags anyone under the debar
-threshold.
+Parses a timetable workbook or CSV into per-date sessions, reusable template
+sessions and student names. Used by the Master Sheet Setup tab's **Import
+schedule from Excel / CSV** box. The built-in rule parser always runs; if an
+OpenAI-compatible API key is configured (`AI_API_KEY`, `OPENAI_API_KEY` or
+`KILO_API_KEY`, optional `AI_BASE_URL` / `OPENAI_BASE_URL` and `AI_MODEL` /
+`OPENAI_MODEL`), the workbook text is also sent to that model and its
+normalised result is validated and merged; any AI error silently falls back to
+the rule output.
 
 ### Request
 
-| Form field | Type | Default | Notes |
-|------------|------|---------|-------|
-| `file` | file | — | **required**; register photo/scan |
-| `debarPercent` | number | `75` | students below this % get `"status": "Debarred"` |
-| `className`, `section`, `month` | string | — | accepted for symmetry with the UI, **not used** server-side |
-| `lines` | JSON string | — | optional browser OCR lines; flattened to tokens, with TrOCR artifacts (stray brackets, dropped slashes like `610` → `6/10`) normalized |
+| Form field | Type | Notes |
+|------------|------|-------|
+| `file` | file | **required**; `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xls`, `.csv` or `.tsv` |
+| `startDate` | string | optional `YYYY-MM-DD`; resolves relative days such as `Day 1`, `Day 2` or a `Day` column containing `1`, `2`, … |
+
+Recognised layouts (best-effort, across all sheets):
+
+- `Date / Session / From / To` tables (dates carry down across blank date cells).
+- `Day / Session / Timing` rows where one column holds a range like `9:00-11:00`.
+- Wide session matrices with timed column headers such as `Morning (9:00-11:00)`.
+- Day section headings (`Day 1 — 2026-03-02` or plain date rows) followed by session rows.
+- Template sheets with no dates → returned as `templateSessions` for every day.
+- Roster sheets with a name column (`Name`, `Student Name`, …) → returned as `roster`.
 
 ### Success — `200`
 
 ```json
 {
   "status": "success",
-  "detected": 10,
-  "results": [
-    { "roll": "101", "name": "Amit Kumar",  "percent": 80.0, "status": "OK" },
-    { "roll": "108", "name": "Kiran Gupta", "percent": 60.0, "status": "Debarred" }
-  ]
+  "source": "rules",
+  "title": "Seminar Schedule",
+  "schedule": {
+    "2026-01-05": [
+      { "name": "Morning", "from": "09:00", "to": "11:00" },
+      { "name": "Afternoon", "from": "13:00", "to": "15:00" }
+    ],
+    "2026-01-06": [
+      { "name": "Lab", "from": "10:00", "to": "12:00" }
+    ]
+  },
+  "templateSessions": [],
+  "dates": ["2026-01-05", "2026-01-06"],
+  "startDate": "2026-01-05",
+  "endDate": "2026-01-06",
+  "sessionCount": 3,
+  "roster": [],
+  "warnings": []
 }
 ```
 
 | Field | Meaning |
 |-------|---------|
-| `results[].percent` | `attended / total × 100`, rounded to 2 dp |
-| `results[].status` | `"OK"` or `"Debarred"` (`percent < debarPercent`) |
-| `detected` | how many rows parsed successfully — rows that didn't parse are **not** included and not counted separately |
+| `source` | `"rules"` or `"ai"` — which parser produced the accepted result |
+| `title` | workbook title / first sheet name when it looks like a title, else `""` |
+| `schedule` | map of `YYYY-MM-DD` → ordered list of `{ name, from, to }` (`from`/`to` are `HH:MM` or `""`) |
+| `templateSessions` | sessions without dates, meant to apply to every day in the chosen range |
+| `dates` / `startDate` / `endDate` | earliest and latest dates found in `schedule` (or `null` when empty) |
+| `sessionCount` | total sessions across `schedule` plus `templateSessions` |
+| `roster` | unique student names found on roster-like sheets or tabs |
+| `warnings` | non-fatal notes, e.g. ignored rows or ambiguous times |
 
 ### Failure — `200`
 
 ```json
-{ "status": "fail", "error": "Failed to extract from register. Please check image quality and format." }
+{
+  "status": "fail",
+  "error": "Could not find dates, session times or student names in the uploaded sheet. Check that it has columns such as Date, Session, From and To."
+}
 ```
-
-Returned when zero rows parsed — usually a wrong image type or unreadable
-handwriting.
 
 ### Errors
 
 | HTTP | Body | Cause |
 |------|------|-------|
 | `400` | `{"error":"No file part"}` / `{"error":"No selected file"}` | missing upload |
-| `400` | `{"error":"Debar percent must be a number."}` | non-numeric `debarPercent` |
-| `400` | `{"status":"fail","error":"Unsupported or corrupted image."}` | undecodable file |
-| `400` | `{"status":"fail","error":"lines must be valid JSON."}` | malformed `lines` field |
-| `400` | `{"status":"fail","error":"Server OCR is not installed. Send browser OCR lines with the request."}` | no `lines` and no EasyOCR fallback |
+| `400` | `{"status":"fail","error":"Upload an Excel (.xlsx, .xls) or CSV (.csv) schedule file."}` | unsupported extension |
+| `400` | `{"status":"fail","error":"..."}` | corrupt/unreadable workbook, invalid `startDate`, or invalid file |
 | `413` | — | over 16 MB |
-| `500` | `{"status":"fail","error":"Could not process the image."}` | unexpected exception |
+| `200` | `{"status":"fail","error":"..."}` | valid file with no recognisable dates, sessions or names |
+| `400` | `{"status":"fail","error":"Could not read the uploaded schedule file."}` | unexpected parser error |
 
 ### Example
 
 ```bash
-curl -X POST http://localhost:5000/monthly-summary \
-  -F "file=@2 3 Attendance.png" \
-  -F "debarPercent=75"
+curl -X POST http://localhost:5000/parse-schedule \
+  -F "file=@schedule.xlsx" \
+  -F "startDate=2026-01-05"
 ```
 
----
-
-## `POST /ai-anomaly` — AttendIQ
-
-Same parser as `/monthly-summary`, then a threshold-based classification.
-
-### Request
-
-| Form field | Type | Default | Notes |
-|------------|------|---------|-------|
-| `file` | file | — | **required**; register photo/scan |
-| `lines` | JSON string | — | optional browser OCR lines (same normalization as `/monthly-summary`) |
-
-### Success — `200`
-
-```json
-{
-  "status": "success",
-  "students": [
-    {
-      "roll": "108",
-      "name": "Kiran Gupta",
-      "percent": 60.0,
-      "anomaly": "Medical Case",
-      "reason": "Low attendance, possibly due to medical reasons."
-    }
-  ],
-  "analysis": "AI Analysis Summary:\nTotal students: 10\nMedical cases (<=60%): 2\nParticipation cases (60-70%): 1\nLow attendance (70-74.99%): 1\nRegular students (>=75%): 6\n"
-}
-```
-
-| `anomaly` value | Range |
-|-----------------|-------|
-| `Medical Case` | `percent ≤ 60` |
-| `Participation Case` | `60 < percent < 70` |
-| `Low Attendance` | `70 ≤ percent < 75` |
-| `Normal` | `percent ≥ 75` (also the fallback when no branch matched) |
-
-`analysis` is a pre-formatted plain-text block rendered inside the "AI Insights"
-panel.
-
-### Errors
-
-Same set as `/monthly-summary` minus the `debarPercent` check (this endpoint
-takes no form fields besides `file` and the optional `lines`).
-
-### Example
-
-```bash
-curl -X POST http://localhost:5000/ai-anomaly \
-  -F "file=@2 3 Attendance.png"
-```
+The uploaded file is deleted in a `finally` block after parsing.
 
 ---
 
@@ -366,12 +346,30 @@ browser also keeps a copy in `localStorage` as an offline fallback.
   "numDays": 5,
   "side": "right",
   "roster": [{ "id": "s_...", "name": "Amit Kumar" }],
+  "schedule": {
+    "2026-12-28": [
+      { "id": "ss_...", "name": "Morning", "from": "09:00", "to": "11:00" },
+      { "id": "ss_...", "name": "Afternoon", "from": "13:00", "to": "15:00" }
+    ]
+  },
   "days": {
-    "2026-12-28": { "present": { "s_...": true }, "updatedAt": "..." }
+    "2026-12-28": {
+      "ss_first": {
+        "present": { "s_...": true },
+        "updatedAt": "..."
+      }
+    }
   },
   "createdAt": "..."
 }
 ```
+
+- `schedule` is optional: `date -> [{ id, name, from, to }]`. Dates absent
+  from `schedule` (or an empty map) fall back to a single implicit whole-day
+  session with id `"day"`.
+- `days` is `date -> sessionId -> { present: { rosterId: boolean }, updatedAt }`.
+  Legacy sessions that stored `days[date] = { present, updatedAt }` are still
+  accepted and normalised by the UI to the implicit `"day"` session.
 
 Upserts the session and returns `{ "status": "success", "id": "...", "updatedAt": "..." }`.
 Missing `roster` / non-object body → `400`.
@@ -397,8 +395,8 @@ Deletes the session; returns `{ "status": "success" }` (also when absent).
 | Model caching | `env.allowLocalModels = false`, `env.useBrowserCache = true`; the ~64 MB quantized model is downloaded from Hugging Face once per browser |
 | Errors | any `catch` shows a friendly message; `err.response.data.error` is preferred when present, else the local error message |
 | Non-success | `status !== "success"` → render `error` in the red box and clear previous results |
-| Corrections | Present/Absent flips are client-side only — the API is stateless and never receives them |
-| Master Sheet | Calls `POST /roster` once for the roster, then `POST /upload` per day (both after browser OCR) and fuzzy-matches detected present names to the roster client-side; roster members missing from a day's sheet default to absent, and unmatched present names are added to the roster and marked present when the day is saved. The session is kept in `localStorage` under `regisai.masterSession.v1` and debounced-saved to `PUT /master-sessions/<id>` (deleted on Start New Session) |
+| Corrections | Present/Absent flips are made client-side; Master Sheet saves them with the session via `PUT /master-sessions/<id>` |
+| Master Sheet | Calls `POST /parse-schedule` optionally for an Excel/CSV schedule + roster, `POST /roster` once for the roster, then `POST /upload` per day **and session** (both after browser OCR) and fuzzy-matches detected present names to the roster client-side; roster members missing from a sheet default to absent, and unmatched present names are added to the roster and marked present when that session is saved. The session (including `schedule` and per-session `days`) is kept in `localStorage` under `regisai.masterSession.v1` and debounced-saved to `PUT /master-sessions/<id>` (deleted on Start New Session) |
 
 ---
 
@@ -414,6 +412,8 @@ curl -X POST http://localhost:5000/upload -F "file=@3 Signature Sheet.png"
 
 Automated coverage for these contracts lives in
 [`backend/tests/test_upload_endpoint.py`](../backend/tests/test_upload_endpoint.py),
-[`backend/tests/test_roster_endpoint.py`](../backend/tests/test_roster_endpoint.py)
-and [`backend/tests/test_detect_lines_endpoint.py`](../backend/tests/test_detect_lines_endpoint.py)
+[`backend/tests/test_roster_endpoint.py`](../backend/tests/test_roster_endpoint.py),
+[`backend/tests/test_detect_lines_endpoint.py`](../backend/tests/test_detect_lines_endpoint.py),
+[`backend/tests/test_parse_schedule_endpoint.py`](../backend/tests/test_parse_schedule_endpoint.py)
+and [`backend/tests/test_master_sessions_endpoint.py`](../backend/tests/test_master_sessions_endpoint.py)
 (OCR stubbed — no PyTorch required).

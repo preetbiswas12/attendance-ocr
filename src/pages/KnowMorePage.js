@@ -1,48 +1,62 @@
 import React from "react";
+import { useNavigate } from "react-router-dom";
 import "../App.css";
 
 function KnowMorePage() {
+  const navigate = useNavigate();
+
   return (
     <div className="knowmore-main-container">
       <h2 className="knowmore-title">Why Choose Regis.AI?</h2>
       <p className="knowmore-subtitle">
-        Regis.AI revolutionizes attendance management for schools, colleges, and organizations. Our AI-powered system transforms sheets into digital records—fast, accurate, and effortless.
+        Regis.AI turns paper attendance sheets into a digital Master Sheet —
+        fast, accurate, and easy to review.
       </p>
 
       <div className="knowmore-features-section">
         <div className="knowmore-feature-box">
           <img src="promo_pics/first.jpg" alt="Upload Sheet" />
           <div>
-            <h4>📝 Paper to Digital</h4>
+            <h4>📄 Paper to Digital</h4>
             <p>
-              <b>Advantage:</b> No more manual data entry! Simply upload your attendance sheet and Regis.AI will instantly convert it into a digital record. This saves hours of tedious work, reduces human error, and ensures your records are always organized and accessible.
+              <b>Advantage:</b> Upload your roster once, then scan each day&apos;s
+              signature sheet. Regis.AI extracts the names and builds one
+              consolidated Master Sheet automatically, saving hours of manual
+              data entry.
             </p>
           </div>
         </div>
         <div className="knowmore-feature-box">
           <img src="/face_pic/face2.jpg" alt="AI Extraction Result" />
           <div>
-            <h4>⚡ AI-Powered Extraction</h4>
+            <h4>🤖 AI-Powered Extraction</h4>
             <p>
-              <b>Advantage:</b> Our advanced OCR technology accurately extracts roll numbers and names—even from complex or messy handwriting. This means you get reliable, fast results every time, regardless of writing style or sheet format.
+              <b>Advantage:</b> Handwriting recognition runs right in your
+              browser, while OpenCV checks whether each student actually signed
+              beside their name. You can review and correct any row before
+              saving.
             </p>
           </div>
         </div>
         <div className="knowmore-feature-box">
-          <img src="/face_pic/face3.jpg" alt="Monthly Summary Example" />
+          <img src="/face_pic/face3.jpg" alt="Master Sheet Example" />
           <div>
-            <h4>📊 Monthly Summarizer</h4>
+            <h4>📊 One Consolidated Master Sheet</h4>
             <p>
-              <b>Advantage:</b> Automatically generate monthly attendance summaries, identify debarred students, and export results in one click. This helps you track attendance trends, comply with institutional policies, and communicate efficiently with students.
+              <b>Advantage:</b> Pick a date range for a seminar, workshop or
+              class series. Mark each day from its signature sheet, then view
+              the full grid or any single day and export it as CSV.
             </p>
           </div>
         </div>
         <div className="knowmore-feature-box">
-          <img src="/promo_pics/fourth.jpg" alt="AttendIQ Insights" />
+          <img src="/promo_pics/fourth.jpg" alt="Cloud Sync" />
           <div>
-            <h4>🤖 AttendIQ Insights</h4>
+            <h4>☁️ Cloud Sync</h4>
             <p>
-              <b>Advantage:</b> AttendIQ analyzes your attendance data to detect anomalies, spot trends, and provide actionable insights. Instantly identify students with low attendance, frequent medical leaves, or unusual patterns—empowering you to take timely action.
+              <b>Advantage:</b> Your roster, dates and marked days are stored
+              locally and synced to the cloud when available, so you can pick
+              up where you left off.
             </p>
           </div>
         </div>
@@ -54,35 +68,29 @@ function KnowMorePage() {
           <div className="workflow-step">
             <div className="workflow-step-label">Step 1</div>
             <div className="workflow-step-desc">
-              Select your class, section, and date.
+              Create a session with a name, start date and number of days.
             </div>
           </div>
           <div className="workflow-connector"></div>
           <div className="workflow-step">
             <div className="workflow-step-label">Step 2</div>
             <div className="workflow-step-desc">
-              Upload a clear image of your attendance sheet.
+              Upload a roster sheet or add student names manually.
             </div>
           </div>
           <div className="workflow-connector"></div>
           <div className="workflow-step">
             <div className="workflow-step-label">Step 3</div>
             <div className="workflow-step-desc">
-              Let our AI extract roll numbers and names automatically.
+              Upload each day&apos;s signature sheet and review the detected
+              attendance.
             </div>
           </div>
           <div className="workflow-connector"></div>
           <div className="workflow-step">
             <div className="workflow-step-label">Step 4</div>
             <div className="workflow-step-desc">
-              Review, copy, or export the results. Generate attendance messages or mark directly on GEHU ERP.
-            </div>
-          </div>
-          <div className="workflow-connector"></div>
-          <div className="workflow-step">
-            <div className="workflow-step-label">Step 5</div>
-            <div className="workflow-step-desc">
-              Use Monthly Summarizer and AttendIQ for deeper analytics and anomaly detection.
+              Export the consolidated Master Sheet or any single day as CSV.
             </div>
           </div>
         </div>
@@ -91,10 +99,16 @@ function KnowMorePage() {
       <div className="knowmore-cta">
         <p>
           <b style={{ color: "#f55c47" }}>
-            Join forward-thinking teams choosing Regis.AI for smarter, streamlined attendance management — built for the future, ready for you.
+            Join forward-thinking teams choosing Regis.AI for smarter,
+            streamlined attendance management.
           </b>
         </p>
-        <button className="knowmore-btn" onClick={() => window.location.href = "/"}>Back to Home</button>
+        <button
+          className="knowmore-btn"
+          onClick={() => navigate("/workplace")}
+        >
+          Back to Dashboard
+        </button>
       </div>
     </div>
   );
