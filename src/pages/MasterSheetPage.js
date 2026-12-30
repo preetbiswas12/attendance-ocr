@@ -2,10 +2,10 @@ import React, { useEffect, useState } from "react";
 import axios from "axios";
 import "../App.css";
 import API_URL from "../api";
-import { recognizeSheet } from "../ocr";
+import { isPdfFile, pdfToPageFiles, recognizeSheet } from "../ocr";
 
 const STORAGE_KEY = "regisai.masterSession.v1";
-const MATCH_THRESHOLD = 0.72;
+const MATCH_THRESHOLD = 0.68;
 const MAX_DAYS = 60;
 const FULL_DAY_ID = "day";
 
@@ -380,6 +380,7 @@ function makeDraft(date, sessionId, record) {
 function normalizeName(value) {
   return String(value || "")
     .toLowerCase()
+    .replace(/^\s*\d+[\s.):-]+/, "")
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
     .filter(Boolean)
@@ -428,7 +429,11 @@ function nameScore(a, b) {
   const tokenScore =
     (tokenSum / Math.max(shorter.length, 1)) *
     (shorter.length / Math.max(longer.length, 1));
-  return Math.max(full, tokenScore);
+  // If a single-word handwritten name (e.g. "Amit") strongly matches one token
+  // of a multi-word roster name ("Amit Kumar"), allow it to match.
+  const singleTokenBoost =
+    shorter.length === 1 && tokenSum >= 0.85 ? tokenSum * 0.85 : 0;
+  return Math.max(full, tokenScore, singleTokenBoost);
 }
 
 export function matchPresent(detected, roster) {
@@ -454,6 +459,8 @@ export function matchPresent(detected, roster) {
 
   const usedDetected = new Set();
   const usedRoster = new Set();
+  const matchedNames = [];
+  const rosterById = new Map(roster.map((s) => [s.id, s]));
   pairs.forEach((pair) => {
     if (usedDetected.has(pair.detectedIndex) || usedRoster.has(pair.id)) {
       return;
@@ -461,6 +468,8 @@ export function matchPresent(detected, roster) {
     usedDetected.add(pair.detectedIndex);
     usedRoster.add(pair.id);
     present[pair.id] = true;
+    const student = rosterById.get(pair.id);
+    if (student) matchedNames.push(student.name);
   });
 
   // Present signatures that do not match anyone on the roster belong to a
@@ -483,6 +492,7 @@ export function matchPresent(detected, roster) {
   return {
     present,
     added,
+    matchedNames,
     matchedCount: usedDetected.size,
     detectedPresentCount: presentNames.length,
   };
@@ -987,29 +997,55 @@ function MasterSheetPage() {
     ) {
       return;
     }
-    const data = new FormData();
-    data.append("file", rosterFile);
     try {
       setRosterLoading(true);
       setSetupError("");
       setSetupMsg("");
-      const lines = await recognizeSheet(rosterFile, setSetupMsg);
-      data.append("lines", JSON.stringify(lines));
-      setSetupMsg("Finding student names…");
-      const res = await axios.post(`${API_URL}/roster`, data, {
-        timeout: 180000,
-      });
-      if (res.data.status === "success") {
-        const names = res.data.names || [];
+      const pageFiles = isPdfFile(rosterFile)
+        ? await pdfToPageFiles(rosterFile, setSetupMsg)
+        : [rosterFile];
+      const allNames = [];
+      const seen = new Set();
+      for (let idx = 0; idx < pageFiles.length; idx += 1) {
+        const pageFile = pageFiles[idx];
+        const prefix =
+          pageFiles.length > 1 ? `Page ${idx + 1}/${pageFiles.length}: ` : "";
+        const data = new FormData();
+        data.append("file", pageFile);
+        const lines = await recognizeSheet(pageFile, (msg) =>
+          setSetupMsg(`${prefix}${msg}`)
+        );
+        data.append("lines", JSON.stringify(lines));
+        setSetupMsg(`${prefix}Finding student names…`);
+        // eslint-disable-next-line no-await-in-loop
+        const res = await axios.post(`${API_URL}/roster`, data, {
+          timeout: 180000,
+        });
+        if (res.data.status === "success") {
+          (res.data.names || []).forEach((name) => {
+            const key = normalizeName(name);
+            if (key && !seen.has(key)) {
+              seen.add(key);
+              allNames.push(name);
+            }
+          });
+        } else if (pageFiles.length === 1) {
+          setSetupError(
+            res.data.error || "Could not read names from the sheet."
+          );
+          return;
+        }
+      }
+      if (allNames.length > 0) {
         setSetup((prev) => ({
           ...prev,
-          roster: names.map((name) => ({ id: makeId(), name })),
+          roster: allNames.map((name) => ({ id: makeId(), name })),
         }));
         setSetupMsg(
-          `Extracted ${names.length} name(s). Review and edit the roster below, then save.`
+          `Extracted ${allNames.length} name(s) from ${pageFiles.length} page(s). Review and edit the roster below, then save.`
         );
       } else {
-        setSetupError(res.data.error || "Could not read names from the sheet.");
+        setSetupError("Could not read names from the sheet.");
       }
     } catch (err) {
       if (err.response?.status === 413) {
@@ -1211,41 +1247,68 @@ function MasterSheetPage() {
       return;
     }
     const uploadSessionId = activeSessionId;
-    const data = new FormData();
-    data.append("file", dayFile);
-    data.append("side", session.side || "right");
     try {
       setDayLoading(true);
       setDayError("");
       setDayInfo("Detecting text lines…");
-      const lines = await recognizeSheet(dayFile, setDayInfo);
-      data.append("lines", JSON.stringify(lines));
-      setDayInfo("Finding student names…");
-      const res = await axios.post(`${API_URL}/upload`, data, {
-        timeout: 180000,
-      });
-      if (res.data.status === "success") {
-        const detected = res.data.students || [];
+      const pageFiles = isPdfFile(dayFile)
+        ? await pdfToPageFiles(dayFile, setDayInfo)
+        : [dayFile];
+      const detected = [];
+      let overlay = "";
+      for (let idx = 0; idx < pageFiles.length; idx += 1) {
+        const pageFile = pageFiles[idx];
+        const prefix =
+          pageFiles.length > 1 ? `Page ${idx + 1}/${pageFiles.length}: ` : "";
+        const data = new FormData();
+        data.append("file", pageFile);
+        data.append("side", session.side || "right");
+        const lines = await recognizeSheet(pageFile, (msg) =>
+          setDayInfo(`${prefix}${msg}`)
+        );
+        data.append("lines", JSON.stringify(lines));
+        setDayInfo(`${prefix}Finding student names…`);
+        // eslint-disable-next-line no-await-in-loop
+        const res = await axios.post(`${API_URL}/upload`, data, {
+          timeout: 180000,
+        });
+        if (res.data.status === "success") {
+          detected.push(...(res.data.students || []));
+          if (!overlay && res.data.overlay) {
+            overlay = res.data.overlay;
+          }
+        } else if (pageFiles.length === 1) {
+          setDayError(
+            res.data.error || "Failed to process the signature sheet."
+          );
+          return;
+        }
+      }
+      if (detected.length > 0) {
         const match = matchPresent(detected, session.roster);
         setDayDraft({
           date: activeDate,
           sessionId: uploadSessionId,
           present: match.present,
-          overlay: res.data.overlay || "",
+          overlay,
           addedStudents: match.added,
+          matchedNames: match.matchedNames,
           matchedCount: match.matchedCount,
           detectedPresentCount: match.detectedPresentCount,
           dirty: true,
         });
         setDayInfo(
-          `Scanned ${detected.length} row(s), detected ${match.detectedPresentCount} signature(s). Matched ${match.matchedCount} to the roster${
-            match.added.length
-              ? ` and found ${match.added.length} new name(s) to add`
-              : ""
-          }. Review the list and save.`
+          `Scanned ${detected.length} row(s) across ${pageFiles.length} page(s), detected ${match.detectedPresentCount} signature(s). ` +
+            (match.matchedNames.length
+              ? `Already in list & present on this sheet: ${match.matchedNames.join(", ")}. `
+              : `Matched ${match.matchedCount} to the roster. `) +
+            (match.added.length
+              ? `Added ${match.added.length} new name(s): ${match.added.map((s) => s.name).join(", ")}. `
+              : "") +
+            `Review the list and save.`
         );
       } else {
-        setDayError(res.data.error || "Failed to process the signature sheet.");
+        setDayError("No student names detected on the uploaded sheet.");
       }
     } catch (err) {
       if (err.response?.status === 413) {
@@ -1676,7 +1739,7 @@ function MasterSheetPage() {
         <div className="master-inline">
           <input
             type="file"
-            accept="image/*"
+            accept="image/*,.pdf,application/pdf"
             onChange={(e) => setRosterFile(e.target.files[0] || null)}
           />
           <button
@@ -1880,7 +1943,7 @@ function MasterSheetPage() {
             <input
               key={dayFileKey}
               type="file"
-              accept="image/*"
+              accept="image/*,.pdf,application/pdf"
               onChange={(e) => setDayFile(e.target.files[0] || null)}
             />
           </label>

@@ -14,6 +14,11 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 try:
+    import fitz
+except Exception:  # pragma: no cover - optional PDF support
+    fitz = None
+
+try:
     import easyocr
 except Exception:  # pragma: no cover - optional server-side fallback
     easyocr = None
@@ -33,7 +38,7 @@ log = logging.getLogger("regisai")
 # =================== FLASK APP & OCR SETUP ===================
 app = Flask(__name__, static_folder=None)
 CORS(app, resources={r"/*": {"origins": "*"}})
-app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16 MB upload cap
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 MB upload cap
 
 _reader = None
 _reader_lock = threading.Lock()
@@ -77,6 +82,13 @@ NAME_STOPWORDS = {
     "period", "topic", "faculty", "teacher", "page", "event", "seminar",
     "workshop", "session", "january", "february", "march", "april", "may",
     "june", "july", "august", "september", "october", "november", "december",
+    "school", "center", "centre", "education", "engineering", "science",
+    "sciences", "technology", "studies", "management", "business", "law",
+    "commerce", "design", "nursing", "agriculture", "hospitality", "tourism",
+    "computer", "applications", "artificial", "intelligence", "biosciences",
+    "medical", "allied", "health", "basic", "liberal", "arts", "distance",
+    "online", "skill", "skills", "entrepreneurship", "learning", "life",
+    "long", "left", "uni", "university", "institute", "college",
 }
 
 
@@ -187,6 +199,135 @@ def _clean_line_text(text):
     return " ".join(words).strip(_TOKEN_EDGE_CHARS)
 
 
+def _extract_text_mask(binary):
+    """Remove table grids and rule fragments, keeping text/signature blobs.
+
+    The previous morphological opening left skewed/curved table borders in
+    place on real scans, gluing every row into one band.  Connected-component
+    filtering handles the same grid even when it is tilted or slightly warped:
+    a table grid is one giant page-spanning component plus long thin rule
+    fragments, while text lives in small compact components.
+    """
+    height, width = binary.shape[:2]
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (binary > 0).astype(np.uint8), connectivity=8
+    )
+    keep = np.zeros_like(binary)
+    thin = max(4, min(height, width) // 200)
+    for idx in range(1, num):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        if area < 4:
+            continue
+        if bw > 0.55 * width or bh > 0.35 * height:
+            continue
+        if (bw >= 10 and bh <= thin) or (bh >= 10 and bw <= thin):
+            continue
+        keep[labels == idx] = 255
+    return keep
+
+
+def _estimate_skew(mask):
+    """Estimate page skew in degrees from the cleaned text mask."""
+    height, width = mask.shape[:2]
+    if height < 40 or width < 40:
+        return 0.0
+    scale = 0.25
+    small = cv2.resize(
+        (mask > 0).astype(np.uint8),
+        (max(1, int(width * scale)), max(1, int(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+    small = (small > 0).astype(np.uint8)
+    sh, sw = small.shape[:2]
+    center = (sw / 2.0, sh / 2.0)
+
+    def score(angle):
+        mat = cv2.getRotationMatrix2D(center, float(angle), 1.0)
+        rotated = cv2.warpAffine(
+            small, mat, (sw, sh), flags=cv2.INTER_NEAREST, borderValue=0
+        )
+        profile = rotated.sum(axis=1).astype(np.float64)
+        if profile.size < 2:
+            return 0.0
+        diff = np.diff(profile)
+        return float(np.sum(diff * diff))
+
+    best_angle, best_score = 0.0, score(0.0)
+    for angle in np.arange(-4.0, 4.01, 0.5):
+        value = score(angle)
+        if value > best_score:
+            best_score, best_angle = value, float(angle)
+    coarse = best_angle
+    for angle in np.arange(coarse - 0.45, coarse + 0.451, 0.1):
+        value = score(angle)
+        if value > best_score:
+            best_score, best_angle = value, float(angle)
+    # Tiny angles are just noise on already-straight synthetic sheets.
+    if abs(best_angle) < 0.25:
+        return 0.0
+    return best_angle
+
+
+def _row_bands(mask):
+    """Find text-line y-bands in a cleaned (and optionally deskewed) mask.
+
+    Dense printed tables have tall signatures and slight curvature that bridge
+    rows in a full-width projection.  Projecting a narrow vertical slice
+    instead keeps rows separate; the slice with the most clean bands supplies
+    the row boundaries for the whole page.
+    """
+    height, width = mask.shape[:2]
+    min_h = max(6, int(height * 0.005))
+    max_h = max(min_h + 1, int(height * 0.18))
+    gap_tol = max(2, int(height * 0.001))
+
+    def bands_in(x0, x1):
+        row_ink = (mask[:, x0:x1] > 0).sum(axis=1)
+        row_on = row_ink >= 2
+        raw_runs = []
+        start = None
+        for y in range(height):
+            if row_on[y] and start is None:
+                start = y
+            elif not row_on[y] and start is not None:
+                raw_runs.append((start, y))
+                start = None
+        if start is not None:
+            raw_runs.append((start, height))
+        merged = []
+        for a, b in raw_runs:
+            if merged and a - merged[-1][1] <= gap_tol:
+                merged[-1] = (merged[-1][0], b)
+            else:
+                merged.append((a, b))
+        result = []
+        for a, b in merged:
+            if b - a < min_h or b - a > max_h:
+                continue
+            if int((mask[a:b, x0:x1] > 0).sum()) < 10:
+                continue
+            result.append((a, b))
+        return result
+
+    best = []
+    if width <= 0:
+        return best
+    for frac in (0.22, 0.35, 0.5, 1.0):
+        win = max(32, int(width * frac))
+        if win >= width:
+            starts = [0]
+        else:
+            step = max(16, win // 3)
+            starts = list(range(0, width - win + 1, step))
+        for x0 in starts:
+            candidate = bands_in(x0, x0 + win)
+            if len(candidate) > len(best):
+                best = candidate
+    return best
+
+
 def detect_text_lines(processed_path):
     """Lightweight text-line detector for browser TrOCR.
 
@@ -200,82 +341,29 @@ def detect_text_lines(processed_path):
         return None
     ink = cv2.bitwise_not(mask)
     height, width = ink.shape
+
     binary = ((ink > 0).astype(np.uint8)) * 255
+    clean = _extract_text_mask(binary)
 
-    # Drop long ruled lines so table borders / notebook rules don't glue rows.
-    # Table borders are broken into cell-sized segments by crossings, so the
-    # kernel must be short enough to catch one cell side but longer than any
-    # letter stroke (roughly 1/10 of the shorter image side).
-    rule_len = max(20, min(height, width) // 22)
-    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (rule_len, 1))
-    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, rule_len))
-    h_rules = cv2.morphologyEx(binary, cv2.MORPH_OPEN, h_kernel)
-    v_rules = cv2.morphologyEx(binary, cv2.MORPH_OPEN, v_kernel)
-    clean = cv2.subtract(binary, cv2.bitwise_or(h_rules, v_rules))
+    # Real scans of wide tables are usually slightly rotated; deskew so text
+    # rows line up across columns, then map boxes back to the uploaded image.
+    clean = (clean > 0).astype(np.uint8) * 255
+    angle = _estimate_skew(clean)
+    matrix = None
+    if abs(angle) >= 0.25:
+        center = (width / 2.0, height / 2.0)
+        matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+        clean = cv2.warpAffine(
+            clean, matrix, (width, height),
+            flags=cv2.INTER_NEAREST, borderValue=0,
+        )
+    inverse = cv2.invertAffineTransform(matrix) if matrix is not None else None
 
-    # Remove leftover rule fragments and photo speckles from the line mask.
-    num, labels, stats, _ = cv2.connectedComponentsWithStats(
-        (clean > 0).astype(np.uint8), connectivity=8
-    )
-    keep = np.zeros_like(clean)
-    thin = max(3, min(height, width) // 350)
-    long_side = 8
-    for idx in range(1, num):
-        area = int(stats[idx, cv2.CC_STAT_AREA])
-        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
-        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
-        if area < 4:
-            continue
-        if (bh <= thin and bw >= long_side) or (bw <= thin and bh >= long_side):
-            continue
-        keep[labels == idx] = 255
-    clean = keep
-
-    # Keep only vertical rules that are genuinely tall (table borders) — letter
-    # stems are much shorter. Used to crop table cells one by one.
-    num_v, v_labels, v_stats, _ = cv2.connectedComponentsWithStats(
-        (v_rules > 0).astype(np.uint8), connectivity=8
-    )
-    table_v_rules = np.zeros_like(v_rules)
-    min_border_h = max(rule_len * 2, int(height * 0.35))
-    for idx in range(1, num_v):
-        if int(v_stats[idx, cv2.CC_STAT_HEIGHT]) >= min_border_h:
-            table_v_rules[v_labels == idx] = 255
-
-    row_ink = (clean > 0).sum(axis=1)
-    row_on = row_ink >= max(2, int(width * 0.0015))
-    gap_tol = max(3, int(height * 0.004))
-
-    raw_runs = []
-    start = None
-    for y in range(height):
-        if row_on[y] and start is None:
-            start = y
-        elif not row_on[y] and start is not None:
-            raw_runs.append((start, y))
-            start = None
-    if start is not None:
-        raw_runs.append((start, height))
-
-    merged = []
-    for a, b in raw_runs:
-        if merged and a - merged[-1][1] <= gap_tol:
-            merged[-1] = (merged[-1][0], b)
-        else:
-            merged.append((a, b))
-
-    # Text lines are at least ~1.2% of the image height; smaller bands are
-    # table-cell specks / rule residue that TrOCR reads as a stray letter.
-    min_h = max(8, int(height * 0.012))
-    max_h = max(min_h + 1, int(height * 0.18))
+    bands = _row_bands(clean)
     lines = []
-    for y1, y2 in merged:
+    for y1, y2 in bands:
         band_h = y2 - y1
-        if band_h < min_h or band_h > max_h:
-            continue
         band = clean[y1:y2]
-        if int((band > 0).sum()) < 10:
-            continue
         col_ink = (band > 0).sum(axis=0)
         col_on = col_ink > 0
 
@@ -292,23 +380,6 @@ def detect_text_lines(processed_path):
         if cstart is not None:
             col_runs.append((cstart, width))
 
-        # Table grid columns: vertical rules that run down most of the page.
-        # (Letter stems are far shorter, so they never count.) Cells become
-        # separate crops, so TrOCR reads one cell at a time.
-        band_v = (table_v_rules[y1:y2] > 0).sum(axis=0) >= max(2, int(band_h * 0.35))
-        col_bounds = []
-        in_b = False
-        b_start = 0
-        for x in range(width):
-            if band_v[x] and not in_b:
-                in_b = True
-                b_start = x
-            elif not band_v[x] and in_b:
-                in_b = False
-                col_bounds.append((b_start + x) // 2)
-        if in_b:
-            col_bounds.append((b_start + width) // 2)
-
         split_gap = max(12, int(band_h * 1.8))
         merged_segments = []
         for a, b in col_runs:
@@ -317,71 +388,38 @@ def detect_text_lines(processed_path):
             else:
                 merged_segments.append((a, b))
 
-        segments = []
-        for a, b in merged_segments:
-            cuts = [x for x in col_bounds if a < x < b]
-            if not cuts:
-                segments.append((a, b, 0, width))
-                continue
-            bounds = [0] + cuts + [width]
-            for left, right in zip(bounds, bounds[1:]):
-                sa, sb = max(a, left), min(b, right)
-                if sb - sa >= 2:
-                    segments.append((sa, sb, left, right))
-
         pad_x = max(4, int(band_h * 0.25))
         pad_y = max(3, int(band_h * 0.15))
-        for a, b, left_limit, right_limit in segments:
+        for a, b in merged_segments:
             if b - a < max(4, band_h // 4):
                 continue
-            in_grid = left_limit > 0 or right_limit < width
-            # Outside a grid, a blob narrower than it is tall is a bullet,
-            # slash or speck — not a readable text line.
-            if not in_grid and (b - a) < band_h:
+            # A blob narrower than it is tall is a bullet, slash or speck —
+            # not a readable text line.
+            if (b - a) < band_h:
                 continue
-            # In a table grid, skip single-character mark cells (the P/A/date
-            # columns): TrOCR would spend seconds per tick and the roster /
-            # signature check only needs the name column.
-            ink_lo, ink_hi = a, b
-            core_a, core_b = a, b
-            if in_grid:
-                # Ignore the 2px next to cell borders (rule residue).
-                if left_limit > 0:
-                    ink_lo = max(ink_lo, left_limit + 2)
-                if right_limit < width:
-                    ink_hi = min(ink_hi, right_limit - 2)
-                if ink_hi <= ink_lo:
-                    continue
-                inner = col_ink[ink_lo:ink_hi]
-                span_cols = np.flatnonzero(inner)
-                if span_cols.size == 0:
-                    continue
-                ink_span = int(span_cols[-1] - span_cols[0] + 1)
-                if ink_span < band_h * 0.8:
-                    continue
-                # Crop tightly around the text itself so table borders never
-                # reach TrOCR (they get misread as "I", "(", ")").
-                core_a = ink_lo + int(span_cols[0])
-                core_b = ink_lo + int(span_cols[-1]) + 1
-            if int(col_ink[ink_lo:ink_hi].sum()) < max(8, band_h // 3):
+            if int(col_ink[a:b].sum()) < max(8, band_h // 3):
                 continue
-            box_x1 = max(0, int(core_a - pad_x))
-            box_x2 = min(width - 1, int(core_b + pad_x))
-            if in_grid:
-                if left_limit > 0:
-                    box_x1 = max(box_x1, left_limit + 3)
-                if right_limit < width:
-                    box_x2 = min(box_x2, right_limit - 3)
+            box_x1 = max(0, int(a - pad_x))
+            box_x2 = min(width - 1, int(b + pad_x))
+            box_y1 = max(0, int(y1 - pad_y))
+            box_y2 = min(height - 1, int(y2 + pad_y))
             if box_x2 - box_x1 < 4:
-                box_x1, box_x2 = max(0, int(core_a)), min(width - 1, int(core_b))
-            lines.append({
-                "box": [
-                    box_x1,
-                    max(0, int(y1 - pad_y)),
-                    box_x2,
-                    min(height - 1, int(y2 + pad_y)),
-                ]
-            })
+                box_x1, box_x2 = max(0, int(a)), min(width - 1, int(b))
+            if inverse is not None:
+                corners = np.array([
+                    [box_x1, box_y1, 1.0],
+                    [box_x2, box_y1, 1.0],
+                    [box_x2, box_y2, 1.0],
+                    [box_x1, box_y2, 1.0],
+                ])
+                mapped = corners.dot(inverse.T)
+                box_x1 = max(0, int(np.floor(mapped[:, 0].min())))
+                box_y1 = max(0, int(np.floor(mapped[:, 1].min())))
+                box_x2 = min(width - 1, int(np.ceil(mapped[:, 0].max())))
+                box_y2 = min(height - 1, int(np.ceil(mapped[:, 1].max())))
+            if box_x2 <= box_x1 or box_y2 <= box_y1:
+                continue
+            lines.append({"box": [box_x1, box_y1, box_x2, box_y2]})
             if len(lines) >= 200:
                 return lines
     return lines
@@ -449,7 +487,7 @@ def _collect_names(ocr_rows, width):
     if len(lines) >= 3:
         starts = sorted(l["xmin"] for l in lines)
         median = starts[len(starts) // 2]
-        lines = [l for l in lines if abs(l["xmin"] - median) <= 0.15 * width]
+        lines = [l for l in lines if abs(l["xmin"] - median) <= 0.25 * width]
 
     lines.sort(key=lambda l: l["ymin"])
     return lines
@@ -576,6 +614,49 @@ def detect_signatures(processed_path, original_path, side="right", ocr_rows=None
 
 
 # =================== TEXT-LINE DETECTOR ENDPOINT ===================
+@app.route('/pdf-pages', methods=['POST'])
+def pdf_pages_endpoint():
+    """Render each page of an uploaded PDF to a PNG data URL."""
+    if fitz is None:
+        return jsonify({'status': 'fail', 'error': 'PDF support is not installed on the server (pymupdf missing).'}), 500
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file part'}), 400
+    file = request.files['file']
+    if not file.filename:
+        return jsonify({'error': 'No selected file'}), 400
+
+    pdf_bytes = file.read()
+    if not pdf_bytes:
+        return jsonify({'status': 'fail', 'error': 'Uploaded PDF is empty.'}), 400
+
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception:
+        return jsonify({'status': 'fail', 'error': 'Could not open PDF file.'}), 400
+
+    try:
+        pages = []
+        for idx, page in enumerate(doc):
+            pix = page.get_pixmap(dpi=150)
+            png_bytes = pix.tobytes("png")
+            b64 = base64.b64encode(png_bytes).decode("ascii")
+            pages.append({
+                'page': idx + 1,
+                'width': pix.width,
+                'height': pix.height,
+                'image': f"data:image/png;base64,{b64}",
+            })
+        if not pages:
+            return jsonify({'status': 'fail', 'error': 'PDF has no pages.'}), 400
+        return jsonify({
+            'status': 'success',
+            'pageCount': len(pages),
+            'pages': pages,
+        })
+    finally:
+        doc.close()
+
+
 @app.route('/detect-lines', methods=['POST'])
 def detect_lines_endpoint():
     """Return horizontal text-line boxes for the browser TrOCR worker."""

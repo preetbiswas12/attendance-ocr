@@ -7,3 +7,4 @@ gunicorn>=21.2
 libsql>=0.1
 openpyxl>=3.1
 xlrd>=2.0
+pymupdf>=1.24

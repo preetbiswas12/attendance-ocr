@@ -7,6 +7,8 @@ import { recognizeSheet } from '../ocr';
 jest.mock('axios');
 jest.mock('../ocr', () => ({
   recognizeSheet: jest.fn(),
+  isPdfFile: jest.fn(() => false),
+  pdfToPageFiles: jest.fn(),
 }));
 
 // Rendering the full page repeatedly is slow on CI runners.
@@ -94,6 +96,23 @@ describe('matchPresent', () => {
     expect(res.added).toHaveLength(0);
     expect(res.present.s1).toBe(true);
     expect(res.present.s2).toBe(false);
+    expect(res.matchedNames).toEqual(['Amit Kumar']);
+  });
+
+  test('matches single-word handwritten name and numbered OCR lines to roster', () => {
+    const res = matchPresent(
+      [
+        { name: 'Amit', present: true },
+        { name: '2. Sara Singh', present: true },
+      ],
+      roster
+    );
+    expect(res.added).toHaveLength(0);
+    expect(res.present.s1).toBe(true);
+    expect(res.present.s2).toBe(true);
+    expect(res.matchedNames).toEqual(
+      expect.arrayContaining(['Amit Kumar', 'Sara Singh'])
+    );
   });
 });
 

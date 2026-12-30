@@ -163,6 +163,57 @@ assert body["schedule"]["2026-03-02"][0]["name"] == "Morning", body
 assert body["schedule"]["2026-03-03"][0]["name"] == "Afternoon", body
 print("5. day section headings  -> sessions attached to each date")
 
+# 5b. Attendance register layout: participant rows with repeated Session 1/2 times
+def build_register(wb):
+    ws = wb.active
+    ws.title = "Attended both sessions"
+    ws.append(["S.no.", "Employee ID", "Name", "School", "Date", "Session 1", "Session 2"])
+    ws.append([1, "GU1", "Raju Ranjan", "SCSE", date(2026, 8, 18),
+               "09:30 am to 12:30 pm", "01:30 pm to 04:30 pm"])
+    ws.append([2, "GU2", "Aditya Raj Shukla", "SCSE", date(2026, 8, 18),
+               "09:30 am to 12:30 pm", "01:30 pm to 04:30 pm"])
+    ws.append([3, "GU3", "Raju Ranjan", "SCSE", date(2026, 8, 19),
+               "09:30 am to 12:30 pm", "01:30 pm to 04:30 pm"])
+    # A daily sheet with participant rows before a mid-sheet header row.
+    ws2 = wb.create_sheet("18th August 2026")
+    ws2.append([1, "GU1", "Raju Ranjan", "SCSE", "AI-404", 1, date(2026, 8, 18),
+                "09:30 am to 12:30 pm", "01:30 pm to 04:30 pm"])
+    ws2.append(["S.no.", "Employee ID", "Name", "School", "Venue", "Table number",
+                "Date", "Session 1", "Session 2"])
+    ws2.append([2, "GU2", "Aditya Raj Shukla", "SCSE", "AI-405", 2, date(2026, 8, 18),
+                "09:30 am to 12:30 pm", "01:30 pm to 04:30 pm"])
+
+res = post("register.xlsx", xlsx_bytes(build_register))
+assert res.status_code == 200, res.get_data(as_text=True)
+body = res.get_json()
+assert body["status"] == "success", body
+sessions = [
+    {"name": "Session 1", "from": "09:30", "to": "12:30"},
+    {"name": "Session 2", "from": "13:30", "to": "16:30"},
+]
+assert body["schedule"] == {
+    "2026-08-18": sessions,
+    "2026-08-19": sessions,
+}, body["schedule"]
+assert body["sessionCount"] == 4, body["sessionCount"]
+assert body["roster"] == ["Raju Ranjan", "Aditya Raj Shukla"], body["roster"]
+print("5b. attendance register  -> one session per Session column per day, deduped roster")
+
+# 5c. Roster sheets longer than 800 rows must not be truncated
+def build_long_roster(wb):
+    ws = wb.active
+    ws.title = "Participants"
+    ws.append(["S.no.", "Employee ID", "Name"])
+    for i in range(1, 851):
+        ws.append([i, f"GU{i:04d}", f"Participant {i}"])
+
+res = post("long-roster.xlsx", xlsx_bytes(build_long_roster))
+assert res.status_code == 200, res.get_data(as_text=True)
+body = res.get_json()
+assert len(body["roster"]) == 850, len(body["roster"])
+assert body["roster"][-1] == "Participant 850", body["roster"][-1]
+print("5c. long roster (>800)   -> all rows extracted")
+
 # 6. Error handling
 res = client.post("/parse-schedule", data={}, content_type="multipart/form-data")
 assert res.status_code == 400, res.status_code

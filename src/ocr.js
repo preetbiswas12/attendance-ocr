@@ -149,6 +149,52 @@ function modelProgressLabel(info) {
   return "Loading OCR model (first time only)…";
 }
 
+export function isPdfFile(file) {
+  if (!file) return false;
+  if (file.type === "application/pdf") return true;
+  return /\.pdf$/i.test(file.name || "");
+}
+
+function dataUrlToFile(dataUrl, filename) {
+  const parts = String(dataUrl).split(",");
+  const mimeMatch = /data:([^;]+);/.exec(parts[0] || "");
+  const mime = mimeMatch ? mimeMatch[1] : "image/png";
+  const binStr = atob(parts[1] || "");
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i += 1) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return new File([bytes], filename, { type: mime });
+}
+
+/**
+ * Render each page of a PDF via the backend into PNG File objects so the
+ * existing browser OCR + signature-detection pipeline can scan every page.
+ * @param {File} file PDF file
+ * @param {(message: string) => void} [onProgress]
+ * @returns {Promise<File[]>}
+ */
+export async function pdfToPageFiles(file, onProgress) {
+  if (typeof onProgress === "function") {
+    onProgress("Converting PDF pages to images…");
+  }
+  const form = new FormData();
+  form.append("file", file);
+  const res = await axios.post(`${API_URL}/pdf-pages`, form, {
+    timeout: 180000,
+  });
+  if (res.data.status !== "success") {
+    throw new Error(res.data.error || "Could not read PDF pages.");
+  }
+  const pages = res.data.pages || [];
+  if (!pages.length) {
+    throw new Error("PDF has no pages.");
+  }
+  return pages.map((p, idx) =>
+    dataUrlToFile(p.image, `page-${p.page || idx + 1}.png`)
+  );
+}
+
 /**
  * Detect lines and read them with browser-side TrOCR.
  * @param {File} file image to scan

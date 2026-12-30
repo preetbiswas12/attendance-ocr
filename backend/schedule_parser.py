@@ -80,6 +80,7 @@ RANGE_RE = re.compile(
     r"(?<!\d)" + _TIME_TOKEN + r"\s*(?:-|–|—|to|until|till)\s*" + _TIME_TOKEN + r"(?!\d)",
     re.I,
 )
+MAX_SHEET_ROWS = 5000
 _ISO_DATE_RE = re.compile(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b")
 _DMY_DATE_RE = re.compile(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b")
 _MONTH_DAY_RE = re.compile(
@@ -376,7 +377,7 @@ def _extract_xlsx(path):
         for sheet in workbook.worksheets:
             rows = []
             for row_idx, row in enumerate(sheet.iter_rows(values_only=True)):
-                if row_idx >= 800:
+                if row_idx >= MAX_SHEET_ROWS:
                     break
                 values = [clean_text(cell) for cell in row[:60]]
                 while values and values[-1] == "":
@@ -399,7 +400,7 @@ def _extract_xls(path):
     sheets = []
     for sheet in book.sheets():
         rows = []
-        for r in range(min(sheet.nrows, 800)):
+        for r in range(min(sheet.nrows, MAX_SHEET_ROWS)):
             values = []
             for c in range(min(sheet.ncols, 60)):
                 cell = sheet.cell(r, c)
@@ -686,6 +687,10 @@ def _parse_wide_matrix(rows, start_date, max_scan=30):
             continue
         date_cols = [i for i, cell in enumerate(row) if _header_kind(cell) == "date"]
         date_col = date_cols[0] if date_cols else None
+        # A data row from a roster/attendance register can also contain time
+        # ranges; never treat a row with a Name header as a matrix header.
+        if date_col is None and any(_header_kind(cell) == "name" for cell in row):
+            continue
         timed_cols = []
         for idx, cell in enumerate(row):
             if idx == date_col or not cell.strip():
@@ -756,8 +761,135 @@ def _parse_wide_matrix(rows, start_date, max_scan=30):
     return {}
 
 
+def _find_roster_header(rows):
+    """Find a header row with a Name column, even in large/late-header sheets."""
+    for idx, row in enumerate(rows):
+        mapping = _header_mapping(row)
+        if "name" not in mapping:
+            continue
+        # Schedule tables with Session / From / To / Time columns are not
+        # participant rosters.
+        if any(k in mapping for k in ("session", "from", "to", "range")):
+            continue
+        return {"row": idx, "mapping": mapping}
+    return None
+
+
+def _attendance_header_candidates(rows):
+    """Yield header-like rows with a Name column and 'Session N' columns.
+
+    Real attendance registers often repeat the same columns for every
+    participant row (Employee ID, Name, School, Date, Session 1, Session 2)
+    where Session 1/2 hold the session time range.  The header can also sit
+    in the middle of a sheet after rows copied from another table, so scan all
+    rows instead of only the first few.
+    """
+    for idx, row in enumerate(rows):
+        mapping = _header_mapping(row)
+        if "name" not in mapping:
+            continue
+        session_cols = []
+        for col, cell in enumerate(row):
+            n = _norm_header(cell)
+            if re.fullmatch(r"session\s*\d+", n):
+                session_cols.append((col, clean_text(cell)))
+        if not session_cols:
+            continue
+        yield {
+            "row": idx,
+            "name_col": mapping["name"],
+            "date_col": mapping.get("date"),
+            "session_cols": session_cols,
+        }
+
+
+def _looks_like_attendance_header(row, header):
+    if header["name_col"] < len(row) and _header_kind(row[header["name_col"]]) == "name":
+        return True
+    for col, _ in header["session_cols"]:
+        if col < len(row) and re.fullmatch(r"session\s*\d+", _norm_header(row[col])):
+            return True
+    return False
+
+
+def _parse_attendance_register(rows, sheet_name, start_date):
+    """Parse an attendance register into per-day sessions and a shared roster.
+
+    Example layout::
+
+        S.no. | Employee ID | Name      | School | Date       | Session 1          | Session 2
+        1     | GU...       | Raju R... | ...    | 2026-08-18 | 09:30 am to 12:30 pm | 01:30 pm to 04:30 pm
+
+    The repeated time ranges describe each session column; every distinct
+    Date becomes a day with those sessions.  Rows are participants, not
+    schedule entries, so they must not create one session per participant.
+    """
+    for header in _attendance_header_candidates(rows):
+        data_rows = []
+        for idx, row in enumerate(rows):
+            if idx == header["row"] or not any(cell.strip() for cell in row):
+                continue
+            if _looks_like_attendance_header(row, header):
+                continue
+            data_rows.append(row)
+
+        sessions = []
+        for col, label in header["session_cols"]:
+            counts = {}
+            for row in data_rows:
+                if col >= len(row):
+                    continue
+                cell = clean_text(row[col])
+                if not cell:
+                    continue
+                rng = split_time_range(cell)
+                if rng["from"] and rng["to"]:
+                    key = (rng["name"], rng["from"], rng["to"])
+                    counts[key] = counts.get(key, 0) + 1
+            if not counts:
+                continue
+            # The most common time range in the column defines the session.
+            name, start, end = max(counts.items(), key=lambda item: item[1])[0]
+            _append_session(sessions, {
+                "name": name or label,
+                "from": start,
+                "to": end,
+            })
+        if not sessions:
+            continue
+
+        dates = []
+        seen = set()
+        date_col = header["date_col"]
+        if date_col is not None:
+            for row in data_rows:
+                if date_col >= len(row):
+                    continue
+                value = clean_text(row[date_col])
+                if not value:
+                    continue
+                parsed = parse_date(value, start_date)
+                if not parsed:
+                    parsed = find_date_in_text(value, start_date)
+                if parsed and parsed not in seen:
+                    seen.add(parsed)
+                    dates.append(parsed)
+        if not dates:
+            sheet_date = find_date_in_text(sheet_name, start_date)
+            if sheet_date:
+                dates = [sheet_date]
+        if dates:
+            schedule = {day: [dict(session) for session in sessions] for day in dates}
+            return schedule, []
+        return {}, sessions
+    return {}, []
+
+
 def _parse_heuristic(rows, start_date):
     """Fallback for header-less sheets with date headings and time ranges."""
+    # A roster / attendance register is a participant list, not a timetable.
+    if _find_roster_header(rows):
+        return {}, []
     schedule = {}
     template = []
     current_date = None
@@ -813,17 +945,14 @@ def _extract_roster(sheets):
     seen = set()
     for sheet in sheets:
         rows = sheet["rows"]
-        header_info = _find_header(rows)
+        header_info = _find_roster_header(rows)
         if not header_info:
             continue
         mapping = header_info["mapping"]
-        if "name" not in mapping:
-            continue
-        # Only treat a sheet as a roster when it is not a schedule table.
-        if any(k in mapping for k in ("session", "from", "to", "range")):
-            continue
         idx = mapping["name"]
-        for row in rows[header_info["row"] + 1:]:
+        # Scan every row: in some attendance registers the header is repeated
+        # in the middle of the sheet, with participant rows before and after.
+        for row in rows:
             if idx >= len(row):
                 continue
             value = clean_text(row[idx])
@@ -853,20 +982,22 @@ def _rule_parse(sheets, start_date):
     template = []
     for sheet in sheets:
         rows = sheet["rows"]
-        header_info = _find_header(rows)
-        tabular = ({}, [])
-        if header_info:
-            tabular = _parse_tabular(rows, header_info, start_date)
-        wide = _parse_wide_matrix(rows, start_date)
-        heuristic = ({}, [])
+        attendance = _parse_attendance_register(rows, sheet["name"], start_date)
+        if attendance[0] or attendance[1]:
+            sheet_schedule, sheet_template = attendance
+        else:
+            header_info = _find_header(rows)
+            tabular = ({}, [])
+            if header_info:
+                tabular = _parse_tabular(rows, header_info, start_date)
+            wide = _parse_wide_matrix(rows, start_date)
 
-        sheet_schedule = tabular[0]
-        sheet_template = tabular[1]
-        if sum(len(v) for v in wide.values()) > sum(len(v) for v in sheet_schedule.values()):
-            sheet_schedule, sheet_template = wide, []
-        if not sheet_schedule and not sheet_template:
-            heuristic = _parse_heuristic(rows, start_date)
-            sheet_schedule, sheet_template = heuristic
+            sheet_schedule = tabular[0]
+            sheet_template = tabular[1]
+            if sum(len(v) for v in wide.values()) > sum(len(v) for v in sheet_schedule.values()):
+                sheet_schedule, sheet_template = wide, []
+            if not sheet_schedule and not sheet_template:
+                sheet_schedule, sheet_template = _parse_heuristic(rows, start_date)
 
         for day, sessions in sheet_schedule.items():
             bucket = schedule.setdefault(day, [])
