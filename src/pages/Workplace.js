@@ -4,78 +4,153 @@ import "../App.css";
 
 function AttendanceDashboardPage() {
   const navigate = useNavigate();
-  const cards = [
+
+  const highlights = [
     {
       key: "master",
+      badge: "Workspace",
       icon: "📋",
       title: "Master Sheet",
-      desc: "Upload a roster once, mark each day from its signature sheet, and get a consolidated attendance sheet for any date range or single day.",
+      desc: "Upload your participant roster or Excel schedule once, scan daily printed or handwritten sheets, and export a consolidated attendance report.",
+      cta: "Open Master Sheet →",
       route: "/master-sheet",
+      primary: true,
+    },
+    {
+      key: "handwriting",
+      badge: "AI OCR",
+      icon: "✍️",
+      title: "Handwriting & Printed Recognition",
+      desc: "Reads both printed tables and handwritten names or signatures added at the bottom of a sheet, matching them automatically against your roster.",
+      cta: "See How It Works →",
+      route: "/know-more",
+      primary: false,
+    },
+    {
+      key: "pdf",
+      badge: "Multi-Format",
+      icon: "📄",
+      title: "Multi-Page PDF & Excel Support",
+      desc: "Upload multi-page PDF attendance packets and Excel (.xlsx / .csv) participant schedules directly with zero manual conversion.",
+      cta: "Get Help & Guide →",
+      route: "/help",
+      primary: false,
     },
   ];
 
   return (
-    <div className="dashboard-container">
-      <header className="dashboard-header">
-        <h1 className="dashboard-logo">RegisAi</h1>
-        <nav className="dashboard-nav" aria-label="App navigation">
+    <div className="site-shell">
+      <header className="site-header">
+        <div
+          className="site-brand"
+          role="button"
+          tabIndex={0}
+          onClick={() => navigate("/workplace")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              navigate("/workplace");
+            }
+          }}
+        >
+          <span className="site-brand-mark" aria-hidden="true">
+            R
+          </span>
+          <span className="site-brand-name">RegisAi</span>
+        </div>
+
+        <nav className="site-nav" aria-label="App navigation">
           <button
             type="button"
-            className="dashboard-nav-btn"
+            className="site-nav-btn"
             onClick={() => navigate("/know-more")}
           >
             Why RegisAi?
           </button>
           <button
             type="button"
-            className="dashboard-nav-btn"
+            className="site-nav-btn"
             onClick={() => navigate("/developers")}
           >
             Developers
           </button>
           <button
             type="button"
-            className="dashboard-nav-btn"
+            className="site-nav-btn"
             onClick={() => navigate("/help")}
           >
             Need help?
           </button>
+          <button
+            type="button"
+            className="site-nav-cta"
+            onClick={() => navigate("/master-sheet")}
+          >
+            Open Master Sheet
+          </button>
         </nav>
       </header>
 
-      <section className="dashboard-greeting">
-        <h2 style={{ fontSize: "2.5rem", color: "#4a4ae6", fontWeight: "bold" }}>
-          Welcome to RegisAi
-        </h2>
-        <p style={{ fontSize: "1.3rem", color: "#fff", marginBottom: "1.5rem" }}>
-          Your smart attendance assistant — upload a roster, mark each day from
-          its signature sheet, and export the consolidated Master Sheet.
-        </p>
-      </section>
-
-      <div className="dashboard-cards big-cards">
-        {cards.map((card) => (
-          <div
-            className={`dashboard-card ${card.key}`}
-            key={card.key}
-            role="button"
-            tabIndex={0}
-            onClick={() => navigate(card.route)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                navigate(card.route);
-              }
-            }}
-          >
-            <div className="card-icon" style={{ fontSize: "3rem" }}>
-              {card.icon}
-            </div>
-            <h3 style={{ fontSize: "1.7rem" }}>{card.title}</h3>
-            <p style={{ fontSize: "1.15rem" }}>{card.desc}</p>
+      <main className="site-main">
+        <section className="hero-section">
+          <span className="hero-pill">
+            Smart Attendance • Printed &amp; Handwritten OCR
+          </span>
+          <h1 className="hero-title">
+            Turn Physical Attendance Sheets into{" "}
+            <span className="hero-title-accent">Clean Master Records</span>
+          </h1>
+          <p className="hero-subtitle">
+            Upload your Excel schedule or roster, scan multi-page PDF or photo
+            signature sheets, automatically match handwritten names, and export
+            accurate session-wise attendance in seconds.
+          </p>
+          <div className="hero-actions">
+            <button
+              type="button"
+              className="hero-btn-primary"
+              onClick={() => navigate("/master-sheet")}
+            >
+              Launch Master Sheet →
+            </button>
+            <button
+              type="button"
+              className="hero-btn-secondary"
+              onClick={() => navigate("/know-more")}
+            >
+              Explore Features
+            </button>
           </div>
-        ))}
-      </div>
+        </section>
+
+        <section className="hero-cards-grid" aria-label="Core capabilities">
+          {highlights.map((card) => (
+            <div
+              key={card.key}
+              className={`feature-card ${card.primary ? "feature-card-primary" : ""}`}
+              role="button"
+              tabIndex={0}
+              onClick={() => navigate(card.route)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  navigate(card.route);
+                }
+              }}
+            >
+              <div className="feature-card-top">
+                <span className="feature-card-icon" aria-hidden="true">
+                  {card.icon}
+                </span>
+                <span className="feature-card-badge">{card.badge}</span>
+              </div>
+              <h2 className="feature-card-title">{card.title}</h2>
+              <p className="feature-card-desc">{card.desc}</p>
+              <span className="feature-card-link">{card.cta}</span>
+            </div>
+          ))}
+        </section>
+      </main>
     </div>
   );
 }
