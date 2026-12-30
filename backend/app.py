@@ -70,8 +70,8 @@ FRONTEND_BUILD_DIR = os.path.normpath(
 # =================== SIGNATURE DETECTION TUNING ===================
 # A cell counts as "present" when the ink beside the name reaches either
 # threshold. Both are deliberately tiny: a dot, tick or initials all count.
-MIN_MARK_INK = 8      # total ink pixels in the signature cell
-MIN_MARK_BLOB = 3     # ...or a single connected blob at least this big
+MIN_MARK_INK = 30     # total non-grid, non-printed ink pixels in the signature cell
+MIN_MARK_BLOB = 10    # ...or a single connected blob at least this big
 MIN_NAME_CONF = 0.35  # OCR confidence required to accept a line as a name
 NAME_STOPWORDS = {
     "name", "names", "student", "students", "signature", "sign", "signed",
@@ -121,8 +121,24 @@ def _cleanup(*paths):
 
 
 # =================== IMAGE PREPROCESSING ===================
+def _deskew_image(gray_or_bgr, binary_ink):
+    """Rotate an image by -skew_angle so tilted phone photos become horizontal."""
+    angle = _estimate_skew(binary_ink)
+    if abs(angle) < 0.35 or abs(angle) > 15.0:
+        return gray_or_bgr, 0.0
+    h, w = gray_or_bgr.shape[:2]
+    center = (w / 2.0, h / 2.0)
+    matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+    border = 255 if len(gray_or_bgr.shape) == 2 else (255, 255, 255)
+    rotated = cv2.warpAffine(
+        gray_or_bgr, matrix, (w, h),
+        flags=cv2.INTER_LINEAR, borderValue=border,
+    )
+    return rotated, angle
+
+
 def preprocess_image(image_path, processed_path=None):
-    """Grayscale -> Gaussian blur -> adaptive threshold.
+    """Grayscale -> Gaussian blur -> adaptive threshold -> deskew.
 
     Returns the output path, or None when the file is not a readable image.
     """
@@ -130,11 +146,18 @@ def preprocess_image(image_path, processed_path=None):
     if img is None:
         return None
     img = cv2.GaussianBlur(img, (3, 3), 0)
-    img = cv2.adaptiveThreshold(
+    thresh = cv2.adaptiveThreshold(
         img, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 15
     )
+    ink = ((cv2.bitwise_not(thresh) > 0).astype(np.uint8)) * 255
+    clean = _extract_text_mask(ink)
+    thresh, angle = _deskew_image(thresh, clean)
+    if abs(angle) >= 0.35:
+        # Also deskew the original image in-place? No, keep original untouched
+        # and let _draw_overlay deskew by the same angle if needed.
+        pass
     out = processed_path or _processed_path(image_path)
-    cv2.imwrite(out, img)
+    cv2.imwrite(out, thresh)
     return out
 
 
@@ -380,7 +403,7 @@ def detect_text_lines(processed_path):
         if cstart is not None:
             col_runs.append((cstart, width))
 
-        split_gap = max(12, int(band_h * 1.8))
+        split_gap = max(8, int(band_h * 0.9))
         merged_segments = []
         for a, b in col_runs:
             if merged_segments and a - merged_segments[-1][1] <= split_gap:
@@ -493,29 +516,107 @@ def _collect_names(ocr_rows, width):
     return lines
 
 
-def _row_bounds(names, idx, height):
+def _detect_table_row_lines(raw_ink):
+    """Detect horizontal table ruling lines and return sorted y-coordinates.
+
+    Uses a wide horizontal morphological opening so only true page/table
+    lines survive, then merges adjacent rows of pixels into single y-positions.
+    """
+    height, width = raw_ink.shape[:2]
+    kernel_w = max(40, width // 10)
+    horiz_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_w, 1))
+    horiz = cv2.morphologyEx(raw_ink, cv2.MORPH_OPEN, horiz_kernel)
+    row_sum = (horiz > 0).sum(axis=1)
+    active_ys = np.where(row_sum >= max(40, int(width * 0.25)))[0]
+    if not len(active_ys):
+        return []
+    lines = []
+    group = [int(active_ys[0])]
+    for y in active_ys[1:]:
+        y = int(y)
+        if y - group[-1] <= 6:
+            group.append(y)
+        else:
+            lines.append(int(sum(group) / len(group)))
+            group = [y]
+    lines.append(int(sum(group) / len(group)))
+    return lines
+
+
+def _row_bounds(names, idx, height, row_lines=None):
     """Vertical band belonging to one name.
 
-    Rows are split halfway between the centres of consecutive names, so a
-    tall signature that starts above the next name still stays in its own
-    row instead of being credited to the student above.
+    When horizontal table ruling lines are detected above and below the name,
+    use those exact line positions across the full width of the page.
+    Otherwise (e.g. handwritten rows below the table), split halfway between
+    consecutive name centres.
     """
     name = names[idx]
-    top = max(0, int(name["ymin"]) - 2)
+    centre = (name["ymin"] + name["ymax"]) / 2.0
+
+    # Fallback bounds from neighbouring names
+    fb_top = max(0, int(name["ymin"]) - 2)
     if idx + 1 < len(names):
-        centre = (name["ymin"] + name["ymax"]) / 2
-        next_centre = (names[idx + 1]["ymin"] + names[idx + 1]["ymax"]) / 2
-        bottom = int((centre + next_centre) / 2)
-        if bottom - top < 4:
-            bottom = int(names[idx + 1]["ymin"]) - 2
+        next_centre = (names[idx + 1]["ymin"] + names[idx + 1]["ymax"]) / 2.0
+        fb_bottom = int((centre + next_centre) / 2.0)
+        if fb_bottom - fb_top < 4:
+            fb_bottom = int(names[idx + 1]["ymin"]) - 2
     else:
-        bottom = height
-    if bottom - top < 4:
-        bottom = min(height, int(name["ymax"]) + 6)
+        fb_bottom = height
+    if fb_bottom - fb_top < 4:
+        fb_bottom = min(height, int(name["ymax"]) + 6)
+
+    if not row_lines:
+        return fb_top, fb_bottom
+
+    above = [y for y in row_lines if y <= name["ymin"] + 4]
+    below = [y for y in row_lines if y >= name["ymax"] - 4]
+    top = fb_top
+    bottom = fb_bottom
+    name_h = max(12.0, name["ymax"] - name["ymin"])
+    if above and (name["ymin"] - above[-1]) <= max(36.0, name_h * 2.5):
+        top = max(0, above[-1] + 2)
+    if below and (below[0] - name["ymax"]) <= max(36.0, name_h * 2.5):
+        bottom = min(height, below[0] - 2)
+    if bottom - top < 6:
+        return fb_top, fb_bottom
     return top, bottom
 
 
-def _signature_zones(name, width, side):
+def _infer_signature_left(names, ocr_rows, width):
+    """Find the x-coordinate where the signature columns begin.
+
+    Tables often have printed columns (e.g. School / Department / Remarks)
+    between the student Name and the Signature column.  Using OCR headers
+    ("Signature", "Session 1") or printed metadata lines lets us skip past
+    those printed columns instead of mistaking printed text for signatures.
+    """
+    if not names or not ocr_rows:
+        return 0
+    name_xmax = sorted(n["xmax"] for n in names)[len(names) // 2]
+    sig_header_xs = []
+    meta_xmax = []
+    for bbox, text, _conf in ocr_rows:
+        xs = [p[0] for p in bbox]
+        xmin, xmax = min(xs), max(xs)
+        if xmin <= name_xmax:
+            continue
+        words = set(re.findall(r"[a-z]+", str(text or "").lower()))
+        if words & {"signature", "signatures", "sign", "signed", "session"}:
+            if xmin < 0.85 * width:
+                sig_header_xs.append(xmin)
+        elif xmax < 0.70 * width and (
+            (words & NAME_STOPWORDS) or not _is_name(text)
+        ):
+            meta_xmax.append(xmax)
+    if sig_header_xs:
+        return max(0, int(min(sig_header_xs)) - 6)
+    if meta_xmax:
+        return min(int(0.75 * width), int(max(meta_xmax)) + 6)
+    return 0
+
+
+def _signature_zones(name, width, side, sig_left_floor=0):
     """Horizontal slices of the row that the signature is expected in.
 
     Returns an empty list when there is no usable space on the chosen side
@@ -523,7 +624,8 @@ def _signature_zones(name, width, side):
     """
     zones = []
     if side in ("right", "both"):
-        zones.append((int(name["xmax"]) + 4, width))
+        left = max(int(name["xmax"]) + 4, int(sig_left_floor))
+        zones.append((left, width))
     if side in ("left", "both"):
         zones.append((0, int(name["xmin"]) - 4))
     usable = []
@@ -534,16 +636,23 @@ def _signature_zones(name, width, side):
     return usable
 
 
-def _draw_overlay(original_path, names, students, side):
+def _draw_overlay(original_path, names, students, side, sig_left_floor=0, skew_angle=0.0, row_lines=None):
     """Draw the name boxes and signature cells we inspected, for the UI."""
     canvas = cv2.imread(original_path)
     if canvas is None:
         return None
     height, width = canvas.shape[:2]
+    if abs(skew_angle) >= 0.35 and abs(skew_angle) <= 15.0:
+        center = (width / 2.0, height / 2.0)
+        matrix = cv2.getRotationMatrix2D(center, skew_angle, 1.0)
+        canvas = cv2.warpAffine(
+            canvas, matrix, (width, height),
+            flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255),
+        )
     for idx, (name, student) in enumerate(zip(names, students)):
-        top, bottom = _row_bounds(names, idx, height)
+        top, bottom = _row_bounds(names, idx, height, row_lines=row_lines)
         colour = (0, 160, 0) if student["present"] else (0, 0, 220)
-        for left, right in _signature_zones(name, width, side):
+        for left, right in _signature_zones(name, width, side, sig_left_floor):
             cv2.rectangle(canvas, (left, top), (min(width - 1, right), bottom), colour, 2)
             label = "PRESENT" if student["present"] else "ABSENT"
             cv2.putText(
@@ -562,8 +671,74 @@ def _draw_overlay(original_path, names, students, side):
     return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
 
 
+def _mask_printed_ocr_boxes(clean_ink, ocr_rows, height, width):
+    """Zero out known printed-text OCR boxes so printed words/numbers never
+    count as handwritten signatures.
+    """
+    if not ocr_rows:
+        return clean_ink
+    for bbox, text, _conf in ocr_rows:
+        t = _clean_line_text(text)
+        words = set(re.findall(r"[a-z]+", t.lower()))
+        digits = sum(c.isdigit() for c in t)
+        letters = sum(c.isalpha() for c in t)
+        is_printed_meta = bool(words & NAME_STOPWORDS) or (digits > letters)
+        if not is_printed_meta:
+            continue
+        xs = [p[0] for p in bbox]
+        ys = [p[1] for p in bbox]
+        x1 = max(0, int(min(xs)) - 2)
+        y1 = max(0, int(min(ys)) - 2)
+        x2 = min(width, int(max(xs)) + 2)
+        y2 = min(height, int(max(ys)) + 2)
+        if x2 > x1 and y2 > y1:
+            clean_ink[y1:y2, x1:x2] = 0
+    return clean_ink
+
+
+def _has_handwritten_signature(region_ink, region_bgr=None):
+    """Distinguish handwritten pen strokes ('scramble inkwork') from noise.
+
+    Checks both connected-component stroke geometry (cursive/connected pen
+    strokes or multiple pen marks) and chromatic pen ink (blue/colored pen)
+    when a color crop is available.
+    """
+    if not region_ink.size:
+        return False, 0, 0
+    total_ink = int(np.count_nonzero(region_ink))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(
+        (region_ink > 0).astype(np.uint8), connectivity=8
+    )
+    marks = 0
+    has_cursive = False
+    for k in range(1, count):
+        area = int(stats[k, cv2.CC_STAT_AREA])
+        bw = int(stats[k, cv2.CC_STAT_WIDTH])
+        bh = int(stats[k, cv2.CC_STAT_HEIGHT])
+        if area >= MIN_MARK_BLOB:
+            marks += 1
+        if bw >= 24 or bh >= 22:
+            has_cursive = True
+
+    pen_pixels = 0
+    if region_bgr is not None and region_bgr.size:
+        hsv = cv2.cvtColor(region_bgr, cv2.COLOR_BGR2HSV)
+        # Colored pen ink (e.g. blue/violet/red ink) has noticeable saturation
+        # and is darker than paper glare, unlike black/gray printed toner.
+        pen_mask = (hsv[:, :, 1] >= 35) & (hsv[:, :, 2] <= 215)
+        pen_pixels = int(np.count_nonzero(pen_mask))
+
+    present = bool(
+        has_cursive
+        or pen_pixels >= 15
+        or total_ink >= MIN_MARK_INK
+        or marks >= 2
+    )
+    return present, total_ink, marks
+
+
 def detect_signatures(processed_path, original_path, side="right", ocr_rows=None):
-    """Find each name, then check the cell beside it for ink.
+    """Find each name, then check the cell beside it for handwritten ink.
 
     ``ocr_rows`` are browser OCR lines ((bbox, text, conf) tuples); when None
     the optional EasyOCR fallback reads the processed image.
@@ -573,8 +748,12 @@ def detect_signatures(processed_path, original_path, side="right", ocr_rows=None
     mask = cv2.imread(processed_path, cv2.IMREAD_GRAYSCALE)
     if mask is None:
         return None
-    ink = cv2.bitwise_not(mask)  # ink = 255, paper = 0
-    height, width = ink.shape
+    raw_ink = ((cv2.bitwise_not(mask) > 0).astype(np.uint8)) * 255
+    height, width = raw_ink.shape
+
+    row_lines = _detect_table_row_lines(raw_ink)
+    # Remove table borders/grid lines before measuring signature ink.
+    ink = _extract_text_mask(raw_ink)
 
     if ocr_rows is None:
         ocr_rows = get_reader().readtext(processed_path, detail=1, paragraph=False)
@@ -582,35 +761,57 @@ def detect_signatures(processed_path, original_path, side="right", ocr_rows=None
     if not names:
         return None
 
+    ink = _mask_printed_ocr_boxes(ink, ocr_rows, height, width)
+    sig_left_floor = _infer_signature_left(names, ocr_rows, width)
+
+    orig_bgr = cv2.imread(original_path)
+    skew_angle = 0.0
+    if orig_bgr is not None:
+        orig_gray = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY)
+        orig_blur = cv2.GaussianBlur(orig_gray, (3, 3), 0)
+        orig_thresh = cv2.adaptiveThreshold(
+            orig_blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 15
+        )
+        orig_ink = ((cv2.bitwise_not(orig_thresh) > 0).astype(np.uint8)) * 255
+        skew_angle = _estimate_skew(_extract_text_mask(orig_ink))
+        if 0.35 <= abs(skew_angle) <= 15.0:
+            center = (width / 2.0, height / 2.0)
+            matrix = cv2.getRotationMatrix2D(center, skew_angle, 1.0)
+            orig_bgr = cv2.warpAffine(
+                orig_bgr, matrix, (width, height),
+                flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255),
+            )
+
     students = []
     for idx, name in enumerate(names):
-        top, bottom = _row_bounds(names, idx, height)
-        zones = _signature_zones(name, width, side)
+        top, bottom = _row_bounds(names, idx, height, row_lines=row_lines)
+        zones = _signature_zones(name, width, side, sig_left_floor)
 
         total_ink = 0
         marks = 0
+        is_present = False
         for left, right in zones:
             region = ink[top:bottom, left:right]
-            if not region.size:
-                continue
-            total_ink += int(np.count_nonzero(region))
-            count, _, stats, _ = cv2.connectedComponentsWithStats(
-                (region > 0).astype(np.uint8), connectivity=8
-            )
-            marks += sum(
-                1 for k in range(1, count)
-                if stats[k, cv2.CC_STAT_AREA] >= MIN_MARK_BLOB
-            )
+            region_bgr = orig_bgr[top:bottom, left:right] if orig_bgr is not None else None
+            zone_present, zone_ink, zone_marks = _has_handwritten_signature(region, region_bgr)
+            total_ink += zone_ink
+            marks += zone_marks
+            if zone_present:
+                is_present = True
 
         students.append({
             "name": name["text"],
-            "present": bool(total_ink >= MIN_MARK_INK or marks > 0),
+            "present": is_present,
             "marks": marks,
             "ink": total_ink,
             "confidence": round(name["conf"], 2),
         })
 
-    return {"students": students, "overlay": _draw_overlay(original_path, names, students, side)}
+    overlay = _draw_overlay(
+        original_path, names, students, side,
+        sig_left_floor=sig_left_floor, skew_angle=skew_angle, row_lines=row_lines,
+    )
+    return {"students": students, "overlay": overlay}
 
 
 # =================== TEXT-LINE DETECTOR ENDPOINT ===================
